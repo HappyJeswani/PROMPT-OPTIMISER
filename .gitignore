@@ -1,0 +1,43 @@
+# .gitignore
+# ---------------------------------------------------------------
+# Files listed here are INVISIBLE to Git — they will never be
+# accidentally committed or pushed to GitHub.
+# ---------------------------------------------------------------
+
+# === SECRETS — Never commit these ===
+.env
+.env.*
+!.env.example        # .env.example is safe (it has no real keys)
+
+# === Python virtual environment ===
+venv/
+.venv/
+env/
+
+# === SQLite database (local only) ===
+*.db
+*.sqlite
+*.sqlite3
+
+# === Frontend dependencies and generated output ===
+frontend/node_modules/
+frontend/.next/
+frontend/.vercel/
+frontend/out/
+
+# === Python cache files ===
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# === IDE / editor folders ===
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# === OS junk files ===
+.DS_Store
+Thumbs.db
