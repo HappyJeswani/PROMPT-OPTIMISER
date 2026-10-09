@@ -51,7 +51,7 @@
   font-size: 13px;
 }
 
-.lp-nav nav > a:hover {
+.lp-nav nav > a:not(.primary-button):not(.secondary-button):hover {
   color: var(--text);
 }
 
@@ -65,11 +65,32 @@
 
 .lp .primary-button {
   box-shadow: 0 8px 28px -8px #8b7cffaa;
+  color: #11170a;
 }
 
-.lp .primary-button:hover,
-.lp .secondary-button:hover {
+.lp .secondary-button {
+  border-color: #41466d;
+  background: #161930;
+  color: var(--text);
+}
+
+.lp .primary-button:hover {
+  background: #a99dff;
+  color: #11170a;
   transform: translateY(-1px);
+}
+
+.lp .secondary-button:hover {
+  border-color: #8b7cff;
+  background: #202543;
+  color: var(--text);
+  transform: translateY(-1px);
+}
+
+.lp .primary-button:focus-visible,
+.lp .secondary-button:focus-visible {
+  outline: 3px solid #a99dff;
+  outline-offset: 3px;
 }
 
 .lp-big {
