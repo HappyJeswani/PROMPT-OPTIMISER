@@ -74,8 +74,18 @@ function PaddlePaymentLink() {
         <div className="eyebrow">SECURE CHECKOUT</div>
         <h1>Opening Paddle Checkout</h1>
         <p className="login-intro">Your payment is processed securely by Paddle. This page does not receive or store card details.</p>
-        {error ? <p className="account-error" role="alert">{error}</p> : <p className="account-muted" role="status">Loading your transaction…</p>}
-        {error && <a className="secondary-button" href="/dashboard/billing">Return to Billing</a>}
+        {error ? (
+          <p className="account-error" role="alert">{error}</p>
+        ) : (
+          <p className="account-muted" role="status">
+            {transactionId
+              ? "Paddle Checkout is linked to this page. After closing Checkout, return to Billing to confirm your wallet balance."
+              : "This checkout link is missing its transaction reference."}
+          </p>
+        )}
+        <Link className="secondary-button payment-return-link" href="/dashboard/billing">
+          Return to Billing
+        </Link>
       </section>
     </main>
   );

@@ -12,6 +12,19 @@ export default function KeysPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const quickstart = `$env:RELAY_API_KEY = "<your Relay gateway key>"
+$env:PROVIDER_API_KEY = "<your provider API key>"
+
+$headers = @{
+    "x-api-key" = $env:RELAY_API_KEY
+    "x-provider" = "groq"
+    "x-provider-api-key" = $env:PROVIDER_API_KEY
+}
+$body = @{
+    messages = @(@{ role = "user"; content = "Explain what an AI gateway does." })
+} | ConvertTo-Json -Depth 8
+
+Invoke-RestMethod -Uri "${API_BASE}/v1/chat/completions" -Method Post -Headers $headers -ContentType "application/json" -Body $body`;
 
   async function createKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -65,6 +78,11 @@ export default function KeysPage() {
     </section>
     <section className="account-panel"><div className="account-panel-heading"><div><div className="eyebrow">YOUR CREDENTIALS</div><h2>{account?.api_keys.length ?? 0} keys</h2></div></div>
       {account?.api_keys.length ? <div className="account-key-list">{account.api_keys.map((key) => <div className="account-key-row" key={key.id}><div><strong>{key.label || "API key"}</strong><span>Created {new Date(key.created_at).toLocaleDateString()} · {key.is_active ? "Active" : "Revoked"}</span></div>{key.is_active && <button className="text-button danger-button" type="button" onClick={() => void revokeKey(key)}>Revoke</button>}</div>)}</div> : <p className="account-muted">You have not created an API key yet.</p>}
+    </section>
+    <section className="account-panel quickstart-panel">
+      <div className="account-panel-heading"><div><div className="eyebrow">FIRST REQUEST</div><h2>Try Relay from PowerShell</h2></div><button className="secondary-button" type="button" onClick={() => void navigator.clipboard.writeText(quickstart).then(() => setNotice("Quick-start example copied.")).catch(() => setError("Could not access the clipboard; select and copy the example instead."))}>Copy example</button></div>
+      <p className="account-muted">Use your Relay key and your own provider key in a trusted terminal or server environment. Supported providers for this endpoint: OpenAI, Gemini, DeepSeek, and Groq. Never put either secret in browser code or a public repository.</p>
+      <pre className="quickstart-code"><code>{quickstart}</code></pre>
     </section>
   </section>;
 }
