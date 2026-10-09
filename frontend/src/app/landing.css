@@ -69,6 +69,9 @@
 }
 
 .lp .secondary-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-color: #41466d;
   background: #161930;
   color: var(--text);
