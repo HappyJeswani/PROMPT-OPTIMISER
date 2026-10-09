@@ -15,6 +15,9 @@ declare global {
         token: string;
         eventCallback: (event: { name: string }) => void;
       }) => void;
+      Checkout: {
+        open: (options: { transactionId: string }) => void;
+      };
     };
   }
 }
@@ -55,6 +58,7 @@ function PaddlePaymentLink() {
           }
         },
       });
+      window.Paddle.Checkout.open({ transactionId });
       initialized.current = true;
     } catch {
       setError("Paddle Checkout could not be initialized. Please try again from Billing.");

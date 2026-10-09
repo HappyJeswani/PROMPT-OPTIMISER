@@ -28,6 +28,9 @@ from models import (
     GatewayWalletTransaction,
     FirebaseAccount,
     GatewayFeedback,
+    GatewayAccountWallet,
+    GatewayEnterpriseEntitlement,
+    GatewayEnterprisePlanPurchase,
     GatewayPaddleTopUp,
     GroqOptimizerMonthlyBudget,
     User,
@@ -689,6 +692,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
         user = User(email="analytics-test@example.invalid")
         session.add(user)
         session.flush()
+        self.user_id = user.id
         api_key = GatewayAPIKey(
             user_id=user.id,
             hashed_key=hash_api_key("analytics-test-key"),
@@ -1069,7 +1073,9 @@ class AnalyticsEndpointTests(unittest.TestCase):
 
     def test_wallet_reservation_blocks_spending_past_available_balance(self):
         session = self.session_factory()
-        session.add(GatewayWallet(api_key_id=self.api_key_id, balance_nanos=4_000_000))
+        session.add(
+            GatewayAccountWallet(user_id=self.user_id, balance_nanos=4_000_000)
+        )
         session.commit()
         session.close()
         with (
@@ -1092,10 +1098,78 @@ class AnalyticsEndpointTests(unittest.TestCase):
         self.assertIsNotNone(reservation)
         self.assertIsNone(second_reservation)
         session = self.session_factory()
-        wallet = session.query(GatewayWallet).one()
+        wallet = session.query(GatewayAccountWallet).one()
         self.assertEqual(wallet.balance_nanos, 4_000_000)
         self.assertEqual(wallet.reserved_nanos, 2_050_000)
         session.close()
+
+    def test_account_wallet_is_shared_across_api_keys(self):
+        session = self.session_factory()
+        second_key = GatewayAPIKey(
+            user_id=self.user_id,
+            hashed_key=hash_api_key("analytics-second-key"),
+            label="Second key",
+            token_balance=0,
+            is_active=True,
+        )
+        session.add(second_key)
+        session.add(
+            GatewayAccountWallet(user_id=self.user_id, balance_nanos=3_000_000)
+        )
+        session.commit()
+        second_key_id = second_key.id
+        session.close()
+
+        with (
+            patch.object(main, "SessionLocal", self.session_factory),
+            patch.dict(
+                main.os.environ,
+                {
+                    "GATEWAY_PRICE_INPUT_USD_PER_MILLION_TOKENS": "0.50",
+                    "GATEWAY_PRICE_OUTPUT_USD_PER_MILLION_TOKENS": "1.00",
+                },
+            ),
+        ):
+            first_reservation = main.reserve_wallet_charge(
+                self.api_key_id, {}, 1, "provider/model"
+            )
+            second_reservation = main.reserve_wallet_charge(
+                second_key_id, {}, 1, "provider/model"
+            )
+
+        self.assertIsNotNone(first_reservation)
+        self.assertIsNone(second_reservation)
+        with self.session_factory() as session:
+            wallet = session.query(GatewayAccountWallet).one()
+            self.assertEqual(wallet.balance_nanos, 3_000_000)
+            self.assertEqual(wallet.reserved_nanos, 2_050_000)
+
+    def test_existing_per_key_wallets_migrate_to_account_wallet_once(self):
+        with self.session_factory() as session:
+            session.add(
+                GatewayWallet(
+                    api_key_id=self.api_key_id,
+                    balance_nanos=4_000_000,
+                    reserved_nanos=1_000_000,
+                )
+            )
+            session.commit()
+
+        with patch.object(main, "SessionLocal", self.session_factory):
+            for _ in range(2):
+                session = self.session_factory()
+                wallet = main._get_or_create_account_wallet(session, self.user_id)
+                balance_nanos = wallet.balance_nanos
+                reserved_nanos = wallet.reserved_nanos
+                session.commit()
+                session.close()
+                self.assertEqual(balance_nanos, 4_000_000)
+                self.assertEqual(reserved_nanos, 1_000_000)
+
+        with self.session_factory() as session:
+            self.assertEqual(session.query(GatewayAccountWallet).count(), 1)
+            legacy_wallet = session.query(GatewayWallet).one()
+            self.assertEqual(legacy_wallet.balance_nanos, 4_000_000)
 
     def test_concurrent_wallet_reservations_cannot_overspend(self):
         with TemporaryDirectory() as directory:
@@ -1120,7 +1194,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
             session.flush()
             api_key_id = api_key.id
             session.add(
-                GatewayWallet(api_key_id=api_key_id, balance_nanos=3_000_000)
+                GatewayAccountWallet(user_id=user.id, balance_nanos=3_000_000)
             )
             session.commit()
             session.close()
@@ -1147,7 +1221,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
 
             self.assertEqual(sum(item is not None for item in reservations), 1)
             session = session_factory()
-            wallet = session.query(GatewayWallet).one()
+            wallet = session.query(GatewayAccountWallet).one()
             self.assertEqual(wallet.reserved_nanos, 2_050_000)
             self.assertGreaterEqual(
                 wallet.balance_nanos - wallet.reserved_nanos, 0
@@ -1158,8 +1232,8 @@ class AnalyticsEndpointTests(unittest.TestCase):
     def test_wallet_settlement_charges_final_provider_usage_and_releases_remainder(self):
         session = self.session_factory()
         session.add(
-            GatewayWallet(
-                api_key_id=self.api_key_id,
+            GatewayAccountWallet(
+                user_id=self.user_id,
                 balance_nanos=5_000_000,
                 reserved_nanos=2_000_000,
             )
@@ -1192,7 +1266,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
         )
 
         session = self.session_factory()
-        wallet = session.query(GatewayWallet).one()
+        wallet = session.query(GatewayAccountWallet).one()
         reservation = session.query(GatewayWalletReservation).one()
         transaction = session.query(GatewayWalletTransaction).one()
         charge = session.query(GatewayChargeEstimate).one()
@@ -1219,8 +1293,8 @@ class AnalyticsEndpointTests(unittest.TestCase):
     def test_failed_upstream_request_releases_wallet_reservation_without_charge(self):
         session = self.session_factory()
         session.add(
-            GatewayWallet(
-                api_key_id=self.api_key_id,
+            GatewayAccountWallet(
+                user_id=self.user_id,
                 balance_nanos=5_000_000,
                 reserved_nanos=2_000_000,
             )
@@ -1252,7 +1326,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
         )
 
         session = self.session_factory()
-        wallet = session.query(GatewayWallet).one()
+        wallet = session.query(GatewayAccountWallet).one()
         reservation = session.query(GatewayWalletReservation).one()
         self.assertEqual(wallet.balance_nanos, 5_000_000)
         self.assertEqual(wallet.reserved_nanos, 0)
@@ -1263,8 +1337,8 @@ class AnalyticsEndpointTests(unittest.TestCase):
     def test_success_without_reported_usage_keeps_funds_reserved_for_reconciliation(self):
         session = self.session_factory()
         session.add(
-            GatewayWallet(
-                api_key_id=self.api_key_id,
+            GatewayAccountWallet(
+                user_id=self.user_id,
                 balance_nanos=5_000_000,
                 reserved_nanos=2_000_000,
             )
@@ -1296,7 +1370,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
         )
 
         session = self.session_factory()
-        wallet = session.query(GatewayWallet).one()
+        wallet = session.query(GatewayAccountWallet).one()
         reservation = session.query(GatewayWalletReservation).one()
         self.assertEqual(wallet.reserved_nanos, 2_000_000)
         self.assertEqual(reservation.state, "pending_usage")
@@ -1377,7 +1451,7 @@ class AnalyticsEndpointTests(unittest.TestCase):
         payload = response.json()
         self.assertTrue(payload["api_key"].startswith("gw_"))
         self.assertEqual(payload["warning"], "Copy this key now. It cannot be shown again.")
-        self.assertEqual(payload["wallet_balance_usd"], "0")
+        self.assertEqual(payload["account_balance_usd"], "0")
         self.assertEqual(account_response.status_code, 200)
         self.assertNotIn("api_key", account_response.json()["api_keys"][0])
 
@@ -1385,8 +1459,8 @@ class AnalyticsEndpointTests(unittest.TestCase):
         key = session.query(GatewayAPIKey).filter(
             GatewayAPIKey.label == "Germany demo"
         ).one()
-        wallet = session.query(GatewayWallet).filter(
-            GatewayWallet.api_key_id == key.id
+        wallet = session.query(GatewayAccountWallet).filter(
+            GatewayAccountWallet.user_id == key.user_id
         ).one()
         self.assertEqual(key.token_balance, 0)
         self.assertEqual(key.hashed_key, hash_api_key(payload["api_key"]))
@@ -1432,6 +1506,32 @@ class AnalyticsEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertIn("at most 10 active", response.json()["detail"])
+
+        with self.session_factory() as session:
+            owner = (
+                session.query(User)
+                .filter_by(email="key-limit@example.invalid")
+                .one()
+            )
+            session.add(
+                GatewayEnterpriseEntitlement(
+                    user_id=owner.id,
+                    max_active_keys=200,
+                )
+            )
+            session.commit()
+        main.app.dependency_overrides[main.verify_firebase_user] = lambda: {
+            "firebase_uid": "key-limit-user",
+            "email": "key-limit@example.invalid",
+        }
+        try:
+            upgraded_response = self.client.post(
+                "/account/keys",
+                json={"label": "Enterprise key"},
+            )
+        finally:
+            main.app.dependency_overrides.pop(main.verify_firebase_user, None)
+        self.assertEqual(upgraded_response.status_code, 201, upgraded_response.text)
 
     def test_account_can_revoke_only_its_own_api_key(self):
         session = self.session_factory()
@@ -1651,8 +1751,8 @@ class AccountBillingEndpointTests(unittest.TestCase):
             session.flush()
             self.gateway_key_id = gateway_key.id
             session.add(
-                GatewayWallet(
-                    api_key_id=gateway_key.id,
+                GatewayAccountWallet(
+                    user_id=self.user.id,
                     balance_nanos=0,
                     reserved_nanos=0,
                 )
@@ -1714,6 +1814,12 @@ class AccountBillingEndpointTests(unittest.TestCase):
                 "id": transaction_id,
                 "status": "completed",
                 "currency_code": "USD",
+                "details": {
+                    "totals": {
+                        "subtotal": str(amount_usd * 100),
+                        "discount": "0",
+                    }
+                },
                 "custom_data": {
                     "gateway_user_id": str(self.user.id),
                     "gateway_api_key_id": str(self.gateway_key_id),
@@ -1723,10 +1829,34 @@ class AccountBillingEndpointTests(unittest.TestCase):
                     {
                         "price_id": "pri_test_credit",
                         "quantity": amount_usd,
+                        "totals": {
+                            "subtotal": str(amount_usd * 100),
+                            "discount": "0",
+                        },
                     }
                 ],
             },
         }
+
+    def _pending_plan_purchase(
+        self,
+        key_limit=200,
+        amount_usd=100,
+        transaction_id="txn_test_top_up",
+    ):
+        self._pending_top_up(amount_usd, transaction_id)
+        with self.session_factory() as session:
+            session.add(
+                GatewayEnterprisePlanPurchase(
+                    paddle_transaction_id=transaction_id,
+                    user_id=self.user.id,
+                    api_key_id=self.gateway_key_id,
+                    amount_nanos=amount_usd * main.NANOS_PER_USD,
+                    max_active_keys=key_limit,
+                    status="pending",
+                )
+            )
+            session.commit()
 
     def test_creates_owner_scoped_checkout_and_persists_pending_top_up(self):
         with (
@@ -1754,7 +1884,10 @@ class AccountBillingEndpointTests(unittest.TestCase):
             "https://sandbox-checkout.paddle.com/test",
         )
         create_transaction.assert_called_once()
-        self.assertEqual(create_transaction.call_args.args[-2:], (self.gateway_key_id, 25))
+        self.assertEqual(
+            create_transaction.call_args.args[-3:],
+            (self.gateway_key_id, 25, None),
+        )
         with self.session_factory() as session:
             top_up = session.query(GatewayPaddleTopUp).one()
             self.assertEqual(top_up.user_id, self.user.id)
@@ -1791,6 +1924,36 @@ class AccountBillingEndpointTests(unittest.TestCase):
             "https://relay.example/pay?_ptxn=txn_test_checkout",
         )
 
+    def test_enterprise_checkout_marks_paid_key_limit_in_paddle_metadata(self):
+        paddle_response = requests.Response()
+        paddle_response.status_code = 201
+        paddle_response._content = json.dumps(
+            {
+                "data": {
+                    "id": "txn_enterprise_checkout",
+                    "checkout": {
+                        "url": "https://relay.example/pay?_ptxn=txn_enterprise_checkout"
+                    },
+                }
+            }
+        ).encode()
+
+        with patch("main.requests.post", return_value=paddle_response) as post:
+            main._create_paddle_transaction(
+                self.paddle_config[1],
+                self.paddle_config[2],
+                self.paddle_config[3],
+                self.user,
+                self.gateway_key_id,
+                100,
+                200,
+            )
+
+        self.assertEqual(
+            post.call_args.kwargs["json"]["custom_data"]["enterprise_key_limit"],
+            "200",
+        )
+
     def test_rejects_top_up_amount_outside_allowed_range(self):
         with patch.object(
             main, "_paddle_configuration", return_value=self.paddle_config
@@ -1800,6 +1963,62 @@ class AccountBillingEndpointTests(unittest.TestCase):
                 json={"api_key_id": self.gateway_key_id, "amount_usd": 4},
             )
         self.assertEqual(response.status_code, 422)
+
+    def test_enterprise_checkout_persists_pending_plan_only_for_matching_price(self):
+        with (
+            patch.object(
+                main, "_paddle_configuration", return_value=self.paddle_config
+            ),
+            patch.object(
+                main,
+                "_create_paddle_transaction",
+                return_value={
+                    "id": "txn_enterprise_200",
+                    "checkout_url": "https://sandbox-checkout.paddle.com/enterprise",
+                },
+            ) as create_transaction,
+        ):
+            response = self.client.post(
+                "/account/billing/checkout",
+                json={
+                    "api_key_id": self.gateway_key_id,
+                    "amount_usd": 100,
+                    "enterprise_key_limit": 200,
+                },
+            )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(
+            create_transaction.call_args.args[-3:],
+            (self.gateway_key_id, 100, 200),
+        )
+        with self.session_factory() as session:
+            purchase = session.query(GatewayEnterprisePlanPurchase).one()
+            self.assertEqual(purchase.status, "pending")
+            self.assertEqual(purchase.max_active_keys, 200)
+            self.assertEqual(
+                session.query(GatewayEnterpriseEntitlement).count(),
+                0,
+            )
+
+    def test_enterprise_plan_price_mismatch_fails_before_creating_checkout(self):
+        with (
+            patch.object(
+                main, "_paddle_configuration", return_value=self.paddle_config
+            ),
+            patch.object(main, "_create_paddle_transaction") as create_transaction,
+        ):
+            response = self.client.post(
+                "/account/billing/checkout",
+                json={
+                    "api_key_id": self.gateway_key_id,
+                    "amount_usd": 100,
+                    "enterprise_key_limit": 1000,
+                },
+            )
+
+        self.assertEqual(response.status_code, 400)
+        create_transaction.assert_not_called()
 
     def test_paddle_checkout_error_logs_provider_reason_without_returning_it(self):
         paddle_response = requests.Response()
@@ -1845,13 +2064,41 @@ class AccountBillingEndpointTests(unittest.TestCase):
         self.assertFalse(response.json()["duplicate"])
         self.assertTrue(duplicate.json()["duplicate"])
         with self.session_factory() as session:
-            wallet = session.query(GatewayWallet).one()
+            wallet = session.query(GatewayAccountWallet).one()
             transaction = session.query(GatewayWalletTransaction).one()
             top_up = session.query(GatewayPaddleTopUp).one()
             self.assertEqual(wallet.balance_nanos, 5 * main.NANOS_PER_USD)
             self.assertEqual(transaction.kind, "paddle_top_up")
             self.assertEqual(transaction.amount_nanos, 5 * main.NANOS_PER_USD)
             self.assertEqual(top_up.status, "completed")
+
+    def test_unknown_checkout_webhook_is_retryable_not_acknowledged(self):
+        response = self._post_completed_webhook(self._completion_event())
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["retry-after"], "5")
+        self.assertIn("retry", response.json()["detail"].lower())
+        with self.session_factory() as session:
+            self.assertEqual(session.query(GatewayWalletTransaction).count(), 0)
+
+    def test_enterprise_completion_credits_shared_wallet_and_unlocks_keys_once(self):
+        self._pending_plan_purchase()
+        event = self._completion_event(amount_usd=100)
+        event["data"]["custom_data"]["enterprise_key_limit"] = "200"
+
+        response = self._post_completed_webhook(event)
+        duplicate = self._post_completed_webhook(event)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["credited"])
+        self.assertTrue(duplicate.json()["duplicate"])
+        with self.session_factory() as session:
+            wallet = session.query(GatewayAccountWallet).one()
+            entitlement = session.query(GatewayEnterpriseEntitlement).one()
+            purchase = session.query(GatewayEnterprisePlanPurchase).one()
+            self.assertEqual(wallet.balance_nanos, 100 * main.NANOS_PER_USD)
+            self.assertEqual(entitlement.max_active_keys, 200)
+            self.assertEqual(purchase.status, "completed")
 
     def test_rejects_invalid_paddle_signature_without_crediting_wallet(self):
         self._pending_top_up()
@@ -1877,7 +2124,23 @@ class AccountBillingEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         with self.session_factory() as session:
-            self.assertEqual(session.query(GatewayWallet).one().balance_nanos, 0)
+            self.assertEqual(
+                session.query(GatewayAccountWallet).one().balance_nanos, 0
+            )
+            self.assertEqual(session.query(GatewayWalletTransaction).count(), 0)
+
+    def test_rejects_paddle_subtotal_mismatch_without_crediting_wallet(self):
+        self._pending_top_up()
+        event = self._completion_event()
+        event["data"]["items"][0]["totals"]["subtotal"] = "5000"
+        event["data"]["details"]["totals"]["subtotal"] = "5000"
+
+        response = self._post_completed_webhook(event)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("amount does not match", response.json()["detail"])
+        with self.session_factory() as session:
+            self.assertEqual(session.query(GatewayAccountWallet).one().balance_nanos, 0)
             self.assertEqual(session.query(GatewayWalletTransaction).count(), 0)
 
     def test_customer_can_submit_bounded_feedback(self):

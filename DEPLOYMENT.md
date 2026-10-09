@@ -107,14 +107,35 @@ The backend verifies Firebase ID tokens and verified email claims before linking
 an account to its API keys. Authenticated users can create up to 10 active keys
 and revoke their own keys; plaintext key material is shown only at creation.
 Account-scoped analytics and wallet endpoints aggregate only keys owned by the
-signed-in Firebase account. New keys start with a zero USD wallet. Firebase
-Authentication does not fund wallets. The Paddle sandbox top-up integration
-uses server-created transactions and credits the selected key only after a
+signed-in Firebase account. Keys are free to create; new accounts can have 10
+active keys and those keys cannot make billable requests until the account has
+prepaid credit. Wallet balance and reservations are shared across the owner's
+keys. The account-wide wallet is created lazily; on first use, existing per-key
+wallet balances and reservations are consolidated into it, preserving the
+existing funded balance. The old per-key wallet rows are retained as migration
+history and are no longer used for new charges.
+
+Paddle purchases can optionally unlock a one-time enterprise tier: $100 adds
+$100 shared prepaid credit and permanently permits up to 200 active keys; $500
+adds $500 and permanently permits up to 1,000. The entitlement is applied only
+after the signed completion webhook matches the locally recorded plan purchase.
+Both custom wallet credit and the enterprise purchases stop working once the
+account's available prepaid balance is exhausted; automatic overage invoicing
+is not enabled.
+
+The Paddle sandbox top-up integration uses server-created transactions and
+credits the shared account wallet only after a
 signature-verified `transaction.completed` webhook. The transaction is matched
-to the locally recorded user, key, amount, USD currency, and configured
-one-dollar credit price; duplicate completion events cannot credit twice.
+to the locally recorded user, key, amount, USD currency, configured one-dollar
+credit price, and Paddle's pre-tax subtotal with no discount; applicable taxes
+remain separate from wallet credit. Duplicate completion events cannot credit
+twice.
+If a completion webhook arrives before the local pending-checkout record is
+committed, the endpoint returns a retryable `503` instead of acknowledging and
+discarding a paid transaction.
 Top-ups are whole-dollar amounts from $5 through $500. Revoke is blocked while
-a key has a nonzero wallet balance, reserved funds, or a pending top-up.
+a key has unresolved usage or a pending top-up; account-wide funds are not
+destroyed when an individual key is revoked.
 Refund/chargeback handling and live Paddle payments must be verified before
 launching paid access.
 
@@ -350,3 +371,16 @@ operator overrides, not a centrally verified price/quality ranking. It does
 not yet prove that a selected tier is the cheapest model that meets a quality
 target. Build a measured prompt benchmark and pricing table before making that
 claim.
+
+## Owner console
+
+Set `OWNER_EMAILS` (comma-separated, verified Firebase emails) on the backend host, then sign in at `/owner-login`. Leave it empty to disable owner access. New tables are created automatically at startup; no migration is needed.
+
+The owner console can issue up to 10 active pitch/demo keys at a time. Each
+expires after 30 days, is rate-limited to 20 requests per minute, and has a
+maximum $5 allowance measured at the configured Relay usage rates. Demo requests
+do not debit a Relay wallet. Callers must provide their own provider API key;
+the provider bills them directly. The allowance is not a cap on that separate
+provider bill. Prompt optimization still uses the service's shared, configured
+monthly optimizer budget. Demo keys are shown only once, can be revoked by the
+owner, and are stored as hashes.

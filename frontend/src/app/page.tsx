@@ -1,51 +1,235 @@
+"use client";
+
 import Link from "next/link";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import "./landing.css";
+
+const MODELS = ["OpenAI model", "Anthropic model", "Gemini model", "DeepSeek model", "Groq model"];
+const BARS = [30, 45, 38, 62, 50, 78, 58, 90, 70, 100, 76, 88];
+
+type Row = { id: number; model: string; ms: number; cost: string };
+
+const TABS = [
+  { id: "analytics", title: "See everything", text: "Request analytics" },
+  { id: "keys", title: "Control access", text: "Create and revoke keys" },
+  { id: "billing", title: "Track usage", text: "Relay usage and wallet balance" },
+] as const;
+
+function Reveal({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const io = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setSeen(true);
+        io.disconnect();
+      }
+    }, { threshold: 0.15 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return <div ref={ref} className={`lp-reveal ${seen ? "seen" : ""}`}>{children}</div>;
+}
+
+function Counter({ to, suffix = "" }: { to: number; suffix?: string }) {
+  const ref = useRef<HTMLElement>(null);
+  const [value, setValue] = useState(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    let frame = 0;
+    const io = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      io.disconnect();
+      const start = performance.now();
+      const tick = (now: number) => {
+        const t = Math.min((now - start) / 1200, 1);
+        setValue(Math.round(to * (1 - (1 - t) ** 3)));
+        if (t < 1) frame = requestAnimationFrame(tick);
+      };
+      frame = requestAnimationFrame(tick);
+    });
+    io.observe(el);
+    return () => {
+      io.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [to]);
+  return <strong ref={ref}>{value}{suffix}</strong>;
+}
 
 export default function LandingPage() {
+  const page = useRef<HTMLElement>(null);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [total, setTotal] = useState(0);
+  const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("analytics");
+
+  useEffect(() => {
+    let id = 0;
+    const push = () => {
+      id += 1;
+      const row: Row = {
+        id,
+        model: MODELS[Math.floor(Math.random() * MODELS.length)],
+        ms: 120 + Math.floor(Math.random() * 700),
+        cost: `$${(Math.random() * 0.02 + 0.001).toFixed(4)}`,
+      };
+      setRows((prev) => [row, ...prev].slice(0, 4));
+      setTotal((n) => n + 1);
+    };
+    push();
+    const timer = setInterval(push, 1600);
+    return () => clearInterval(timer);
+  }, []);
+
+  const onMove = (event: React.MouseEvent<HTMLElement>) => {
+    const el = page.current;
+    if (!el) return;
+    el.style.setProperty("--mx", `${event.clientX}px`);
+    el.style.setProperty("--my", `${event.clientY}px`);
+  };
+
   return (
-    <main className="landing-page">
-      <header className="landing-nav">
-        <Link className="brand" href="/" aria-label="Relay home">
-          <span className="brand-mark">r</span>
-          <span className="brand-name">relay<span>.</span></span>
-        </Link>
-        <nav aria-label="Public navigation">
-          <a href="#features">Features</a>
-          <Link className="secondary-button" href="/login">Sign in</Link>
-          <Link className="primary-button" href="/login?mode=sign-up">Create account <span>→</span></Link>
-        </nav>
-      </header>
-      <section className="landing-hero">
-        <div className="eyebrow">THE AI GATEWAY BUILT FOR CLARITY</div>
-        <h1>One gateway.<br /><span>Every request accounted for.</span></h1>
-        <p>
-          Route AI requests through a simple API, manage your keys, and see
-          usage, wallet activity, and request analytics in one place.
-        </p>
-        <div className="landing-actions">
-          <Link className="primary-button" href="/login?mode=sign-up">Get started <span>→</span></Link>
-          <a className="secondary-button" href="#features">Explore the dashboard</a>
-        </div>
-        <div className="landing-preview" aria-label="Relay dashboard preview">
-          <div className="preview-top"><span className="brand-mark">r</span><b>relay<span>.</span></b><span className="connection-pill is-live"><i className="status-dot" /> Usage overview</span></div>
-          <div className="preview-stats">
-            <div><small>REQUESTS</small><strong>Usage, in focus</strong></div>
-            <div><small>API KEYS</small><strong>Your keys, your control</strong></div>
-            <div><small>BILLING</small><strong>Wallet transparency</strong></div>
+    <main className="lp" ref={page} onMouseMove={onMove}>
+      <div className="lp-wrap">
+        <header className="lp-nav">
+          <Link className="brand" href="/" aria-label="Relay home">
+            <span className="brand-mark">r</span>
+            <span className="brand-name">relay<span>.</span></span>
+          </Link>
+          <nav aria-label="Public navigation">
+            <a href="#how">How it works</a>
+            <a href="#features">Features</a>
+            <Link className="secondary-button" href="/login">Sign in</Link>
+            <Link className="primary-button" href="/login?mode=sign-up">Get started</Link>
+          </nav>
+        </header>
+
+        <section className="lp-hero">
+          <div>
+            <span className="lp-pill"><i /> Supported models · one dashboard</span>
+            <h1>Every AI request, <em>clear as day.</em></h1>
+            <p className="lp-sub">Route supported model requests through Relay. Manage gateway keys and track Relay usage in one dashboard.</p>
+            <div className="lp-cta">
+              <Link className="primary-button lp-big" href="/login?mode=sign-up">Create free account →</Link>
+              <a className="secondary-button lp-big" href="#features">See what&apos;s inside</a>
+            </div>
+            <div className="lp-trust"><span>Supported API formats</span><span>Usage estimates</span><span>Revocable keys</span></div>
           </div>
-          <div className="preview-chart" aria-hidden="true">{[24, 37, 29, 58, 42, 72, 48, 86, 64, 100, 74, 92, 55, 78, 43, 66, 86, 62, 98, 70, 52, 82, 46, 68].map((height, index) => <i key={index} style={{ height: `${height}%` }} />)}</div>
-          <div className="preview-caption">A clear view of your gateway activity</div>
-        </div>
-      </section>
-      <section className="landing-features" id="features">
-        <div className="eyebrow">A BETTER WAY TO OPERATE</div>
-        <h2>Everything you need to get started.</h2>
-        <div className="feature-grid">
-          <article><span>⌘</span><h3>API key management</h3><p>Create, label, and revoke gateway keys from your private workspace.</p></article>
-          <article><span>⌁</span><h3>Useful analytics</h3><p>Understand request volume, model usage, outcomes, and token reporting.</p></article>
-          <article><span>◉</span><h3>Transparent billing</h3><p>Review wallet activity and available balance. Top-ups appear when enabled.</p></article>
-        </div>
-      </section>
-      <footer className="landing-footer"><Link className="brand" href="/"><span className="brand-mark">r</span><span className="brand-name">relay<span>.</span></span></Link><span>AI gateway analytics and account tools.</span><Link href="/login">Customer sign in</Link></footer>
+
+          <div className="lp-term" aria-label="Simulated request feed preview">
+            <div className="lp-term-bar"><b /><b /><b /><span>simulated preview · sample data</span></div>
+            <div className="lp-feed">
+              {rows.map((row) => (
+                <div className="lp-row" key={row.id}>
+                  <span className="ok">200</span>
+                  <span>{row.model}</span>
+                  <span className="ms">{row.ms}ms</span>
+                  <span className="cost">{row.cost}</span>
+                </div>
+              ))}
+            </div>
+            <div className="lp-term-foot">
+              <div><small>Requests</small><strong>{total}</strong></div>
+              <div><small>Preview status</small><strong>Sample</strong></div>
+              <div><small>Model families</small><strong>{MODELS.length}</strong></div>
+            </div>
+            <p className="lp-preview-note">Illustrative animation only; these are not live requests, measured latency, or actual charges.</p>
+          </div>
+        </section>
+
+        <section className="lp-section" id="how">
+          <Reveal>
+            <div className="lp-head">
+              <div className="eyebrow">HOW IT WORKS</div>
+              <h2>Up and running in three steps</h2>
+              <p>No setup maze. Just a key and a request.</p>
+            </div>
+            <div className="lp-steps">
+              <div className="lp-step"><div className="n">1</div><h3>Create a key</h3><p>Sign up and generate a gateway key in one click.</p><div className="lp-code">gw_••••••••</div></div>
+              <div className="lp-step"><div className="n">2</div><h3>Send requests</h3><p>Use a supported endpoint and provide your provider API key.</p><div className="lp-code">POST /v1/messages</div></div>
+              <div className="lp-step"><div className="n">3</div><h3>Review usage</h3><p>See request activity and Relay-metered usage in your dashboard.</p><div className="lp-code">dashboard → analytics</div></div>
+            </div>
+          </Reveal>
+        </section>
+
+        <section className="lp-section" id="features">
+          <Reveal>
+            <div className="lp-head">
+              <div className="eyebrow">THE DASHBOARD</div>
+              <h2>Pick a feature, try it</h2>
+              <p>Everything you need, nothing you don&apos;t.</p>
+            </div>
+            <div className="lp-tabs">
+              <div className="lp-tablist" role="tablist">
+                {TABS.map((item) => (
+                  <button key={item.id} role="tab" aria-selected={tab === item.id} className={`lp-tab ${tab === item.id ? "on" : ""}`} onClick={() => setTab(item.id)}>
+                    <strong>{item.title}</strong><small>{item.text}</small>
+                  </button>
+                ))}
+              </div>
+              <div className="lp-panel" key={tab} role="tabpanel">
+                {tab === "analytics" && (
+                  <>
+                    <strong>Sample requests · illustrative only</strong>
+                    <div className="lp-bars">{BARS.map((h, i) => <i key={i} style={{ height: `${h}%`, animationDelay: `${i * 40}ms` }} />)}</div>
+                  </>
+                )}
+                {tab === "keys" && (
+                  <>
+                    <strong>Your API keys</strong>
+                    <div className="lp-list">
+                      <div className="lp-item"><span>Production</span><code>gw_a91f…</code><span className="lp-tag">Sample</span></div>
+                      <div className="lp-item"><span>Staging</span><code>gw_47cd…</code><span className="lp-tag">Sample</span></div>
+                      <div className="lp-item"><span>Old test key</span><code>gw_02be…</code><span className="lp-tag off">Sample</span></div>
+                    </div>
+                  </>
+                )}
+                {tab === "billing" && (
+                  <>
+                    <strong>Wallet balance</strong>
+                    <div className="lp-balance">$24.80</div>
+                    <small style={{ color: "var(--muted)" }}>Illustrative sample only. Relay usage is estimated from configured rates; provider charges are separate.</small>
+                    <div className="lp-list">
+                      <div className="lp-item"><span>Sample request A</span><span>−$0.0042</span></div>
+                      <div className="lp-item"><span>Sample request B</span><span>−$0.0061</span></div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </Reveal>
+        </section>
+
+        <section className="lp-section">
+          <Reveal>
+            <div className="lp-stats">
+              <div className="lp-stat"><Counter to={2} /><small>supported API formats</small></div>
+              <div className="lp-stat"><Counter to={5} /><small>provider integrations</small></div>
+              <div className="lp-stat"><Counter to={10} /><small>active keys on a new account</small></div>
+              <div className="lp-stat"><Counter to={30} /><small>default requests per minute per key</small></div>
+            </div>
+          </Reveal>
+        </section>
+
+        <Reveal>
+          <section className="lp-final">
+            <h2>Ready to see your requests?</h2>
+            <p>Create an account and send your first request today.</p>
+            <div className="lp-cta">
+              <Link className="primary-button lp-big" href="/login?mode=sign-up">Get started →</Link>
+              <Link className="secondary-button lp-big" href="/login">Sign in</Link>
+            </div>
+          </section>
+        </Reveal>
+
+        <footer className="lp-footer">
+          <Link className="brand" href="/"><span className="brand-mark">r</span><span className="brand-name">relay<span>.</span></span></Link>
+          <span>AI gateway analytics and account tools.</span>
+        </footer>
+      </div>
     </main>
   );
 }

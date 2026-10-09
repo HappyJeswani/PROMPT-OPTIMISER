@@ -26,6 +26,7 @@ export type AccountAPIKey = {
 export type Account = {
   id: number;
   email: string;
+  max_active_keys: number;
   api_keys: AccountAPIKey[];
 };
 

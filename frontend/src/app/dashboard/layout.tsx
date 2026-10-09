@@ -10,6 +10,7 @@ const links = [
   { href: "/dashboard/keys", label: "API keys", icon: "⌘" },
   { href: "/dashboard/billing", label: "Billing", icon: "◉" },
   { href: "/dashboard/analytics", label: "Analytics", icon: "⌁" },
+  { href: "/dashboard/guide", label: "Guide", icon: "?" },
   { href: "/dashboard/feedback", label: "Feedback", icon: "✳" },
 ];
 

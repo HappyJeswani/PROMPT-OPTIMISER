@@ -8,6 +8,7 @@ import requests
 import json
 import secrets
 import time
+from typing import Literal
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from uuid import uuid4
@@ -15,7 +16,7 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
@@ -24,7 +25,11 @@ from database import Base, SessionLocal, engine
 from models import (
     GatewayAPIKey,
     GatewayChargeEstimate,
+    GatewayDemoKey,
     FirebaseAccount,
+    GatewayAccountWallet,
+    GatewayEnterpriseEntitlement,
+    GatewayEnterprisePlanPurchase,
     GatewayFeedback,
     GatewayPaddleTopUp,
     GatewayRateLimitBucket,
@@ -43,6 +48,7 @@ from firebase_identity import (
     verify_firebase_id_token,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+import owner as owner_ops
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pipeline import (
     analyze_prompt,
@@ -61,10 +67,77 @@ from pipeline import (
     optimizer_token_ceiling,
 )
 
-app = FastAPI(title="Enterprise AI Gateway")
+load_dotenv()
+_EXPOSE_DOCS = os.getenv("EXPOSE_API_DOCS", "").strip().lower() in {"1", "true", "yes"}
+app = FastAPI(
+    title="Enterprise AI Gateway",
+    docs_url="/docs" if _EXPOSE_DOCS else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _EXPOSE_DOCS else None,
+)
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+MAX_REQUEST_BODY_BYTES = int(os.getenv("MAX_REQUEST_BODY_BYTES", str(2 * 1024 * 1024)))
+MAX_CHAT_MESSAGES = 500
+
+
+class BodySizeLimitMiddleware:
+    """Reject oversized request bodies before they are buffered in memory."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def too_large():
+            body = b'{"detail":"Request body too large"}'
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 413,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = MAX_REQUEST_BODY_BYTES + 1
+                if declared > MAX_REQUEST_BODY_BYTES:
+                    await too_large()
+                    return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_REQUEST_BODY_BYTES:
+                    raise _BodyTooLarge()
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except _BodyTooLarge:
+            await too_large()
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+
 Base.metadata.create_all(bind=engine)
 RATE_LIMIT_REQUESTS_PER_MINUTE = int(
     os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "30")
@@ -75,6 +148,43 @@ NANOS_PER_USD = 1_000_000_000
 TOKENS_PER_MILLION = 1_000_000
 MAX_BUDGET_NANOS = (1 << 63) - 1
 MAX_BILLABLE_OUTPUT_TOKENS = 8192
+OWNER_DEMO_KEY_MAX_ACTIVE = 10
+OWNER_DEMO_KEY_REQUESTS_PER_MINUTE = 20
+OWNER_DEMO_KEY_LIFETIME = timedelta(days=30)
+OWNER_DEMO_KEY_USAGE_CAP_NANOS = 5 * NANOS_PER_USD
+
+
+def _get_or_create_account_wallet(db, user_id: int) -> GatewayAccountWallet:
+    owner = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if owner is None:
+        raise RuntimeError("Wallet references a missing account owner.")
+    wallet = (
+        db.query(GatewayAccountWallet)
+        .filter(GatewayAccountWallet.user_id == user_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if wallet is None:
+        legacy_wallets = (
+            db.query(GatewayWallet)
+            .join(GatewayAPIKey, GatewayAPIKey.id == GatewayWallet.api_key_id)
+            .filter(GatewayAPIKey.user_id == user_id)
+            .with_for_update()
+            .all()
+        )
+        wallet = GatewayAccountWallet(
+            user_id=user_id,
+            balance_nanos=sum(item.balance_nanos for item in legacy_wallets),
+            reserved_nanos=sum(item.reserved_nanos for item in legacy_wallets),
+        )
+        db.add(wallet)
+        db.flush()
+    return wallet
 
 
 class OptimizerBudgetConfigurationError(RuntimeError):
@@ -99,7 +209,8 @@ class CreatePaddleCheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     api_key_id: int = Field(gt=0)
-    amount_usd: int = Field(ge=5, le=500)
+    amount_usd: int = Field(ge=5, le=500, strict=True)
+    enterprise_key_limit: Literal[200, 1000] | None = None
 
 
 class CreateFeedbackRequest(BaseModel):
@@ -107,6 +218,57 @@ class CreateFeedbackRequest(BaseModel):
 
     category: str = Field(pattern="^(bug|idea|billing|other)$")
     message: str = Field(min_length=10, max_length=4000)
+
+
+class OwnerSuspendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    suspended: bool
+    reason: str = Field(default="", max_length=500)
+
+
+class OwnerNotesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    notes: str = Field(default="", max_length=4000)
+
+
+class OwnerAdjustBalanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    direction: Literal["credit", "debit"]
+    amount_usd: Decimal = Field(gt=0, le=10000, max_digits=12, decimal_places=6)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class OwnerKeyLimitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_active_keys: int = Field(ge=1, le=10000)
+
+
+class OwnerKeyStateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: bool
+
+
+class OwnerRateLimitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requests_per_minute: int | None = Field(default=None, ge=1, le=100000)
+
+
+class OwnerFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_resolved: bool
+
+
+class OwnerDemoKeyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="Pitch demo", min_length=1, max_length=60)
 
 
 app.add_middleware(
@@ -119,7 +281,7 @@ app.add_middleware(
         if origin.strip()
     ],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=[
         "Authorization",
         "Content-Type",
@@ -128,6 +290,22 @@ app.add_middleware(
         "x-provider-api-key",
     ],
 )
+
+
+app.add_middleware(BodySizeLimitMiddleware)
+
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+    )
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 # ================================================================
 # SERVER-SIDE UPSTREAM KEYS
@@ -179,7 +357,37 @@ def record_usage(
             )
             if reservation is None:
                 raise RuntimeError("Pending wallet reservation was not found.")
-            if outcome == "completed" and 200 <= status_code < 300:
+            user_id = (
+                db.query(GatewayAPIKey.user_id)
+                .filter(GatewayAPIKey.id == api_key_id)
+                .scalar()
+            )
+            if user_id is None:
+                raise RuntimeError("Wallet reservation references a missing API key.")
+            demo_key = (
+                db.query(GatewayDemoKey)
+                .filter(GatewayDemoKey.api_key_id == api_key_id)
+                .with_for_update()
+                .one_or_none()
+            )
+            wallet = (
+                _get_or_create_account_wallet(db, user_id)
+                if demo_key is None
+                else None
+            )
+            if demo_key is not None:
+                _settle_demo_reservation(
+                    db,
+                    demo_key,
+                    reservation,
+                    usage_event,
+                    outcome,
+                    status_code,
+                    model,
+                    provider_input_tokens,
+                    provider_output_tokens,
+                )
+            elif outcome == "completed" and 200 <= status_code < 300:
                 if (
                     model
                     and safe_token_count(provider_input_tokens) is not None
@@ -192,31 +400,25 @@ def record_usage(
                     charge_nanos = _gateway_fee_nanos(
                         provider_input_tokens, provider_output_tokens, prices
                     )
-                    wallet = (
-                        db.query(GatewayWallet)
-                        .filter(GatewayWallet.api_key_id == api_key_id)
-                        .with_for_update()
-                        .one()
-                    )
                     updated = (
-                        db.query(GatewayWallet)
+                        db.query(GatewayAccountWallet)
                         .filter(
-                            GatewayWallet.api_key_id == api_key_id,
-                            GatewayWallet.reserved_nanos
+                            GatewayAccountWallet.user_id == user_id,
+                            GatewayAccountWallet.reserved_nanos
                             >= reservation.reserved_nanos,
-                            GatewayWallet.balance_nanos
+                            GatewayAccountWallet.balance_nanos
                             - (
-                                GatewayWallet.reserved_nanos
+                                GatewayAccountWallet.reserved_nanos
                                 - reservation.reserved_nanos
                             )
                             >= charge_nanos,
                         )
                         .update(
                             {
-                                GatewayWallet.balance_nanos:
-                                    GatewayWallet.balance_nanos - charge_nanos,
-                                GatewayWallet.reserved_nanos:
-                                    GatewayWallet.reserved_nanos
+                                GatewayAccountWallet.balance_nanos:
+                                    GatewayAccountWallet.balance_nanos - charge_nanos,
+                                GatewayAccountWallet.reserved_nanos:
+                                    GatewayAccountWallet.reserved_nanos
                                     - reservation.reserved_nanos,
                             },
                             synchronize_session=False,
@@ -255,22 +457,17 @@ def record_usage(
                     reservation.state = "pending_usage"
                     reservation.usage_event_id = usage_event.id
             else:
-                wallet = (
-                    db.query(GatewayWallet)
-                    .filter(GatewayWallet.api_key_id == api_key_id)
-                    .with_for_update()
-                    .one()
-                )
                 updated = (
-                    db.query(GatewayWallet)
+                    db.query(GatewayAccountWallet)
                     .filter(
-                        GatewayWallet.api_key_id == api_key_id,
-                        GatewayWallet.reserved_nanos >= reservation.reserved_nanos,
+                        GatewayAccountWallet.user_id == user_id,
+                        GatewayAccountWallet.reserved_nanos
+                        >= reservation.reserved_nanos,
                     )
                     .update(
                         {
-                            GatewayWallet.reserved_nanos:
-                                GatewayWallet.reserved_nanos
+                            GatewayAccountWallet.reserved_nanos:
+                                GatewayAccountWallet.reserved_nanos
                                 - reservation.reserved_nanos,
                         },
                         synchronize_session=False,
@@ -310,6 +507,64 @@ def record_usage(
         raise
     finally:
         db.close()
+
+
+def _settle_demo_reservation(
+    db,
+    demo_key: GatewayDemoKey,
+    reservation: GatewayWalletReservation,
+    usage_event: GatewayUsageEvent,
+    outcome: str,
+    status_code: int,
+    model: str | None,
+    provider_input_tokens: int | None,
+    provider_output_tokens: int | None,
+) -> None:
+    if outcome == "completed" and 200 <= status_code < 300:
+        if (
+            model
+            and safe_token_count(provider_input_tokens) is not None
+            and safe_token_count(provider_output_tokens) is not None
+        ):
+            if demo_key.reserved_nanos < reservation.reserved_nanos:
+                raise RuntimeError("Demo usage reservation could not be settled.")
+            prices = (
+                Decimal(reservation.input_price_usd_per_million),
+                Decimal(reservation.output_price_usd_per_million),
+            )
+            estimated_usage = _gateway_fee_nanos(
+                provider_input_tokens, provider_output_tokens, prices
+            )
+            metered_usage = min(
+                estimated_usage,
+                max(0, demo_key.max_usage_nanos - demo_key.spent_nanos),
+            )
+            demo_key.reserved_nanos -= reservation.reserved_nanos
+            demo_key.spent_nanos += metered_usage
+            db.add(
+                GatewayChargeEstimate(
+                    api_key_id=reservation.api_key_id,
+                    usage_event_id=usage_event.id,
+                    model=model,
+                    input_tokens=provider_input_tokens,
+                    output_tokens=provider_output_tokens,
+                    input_price_usd_per_million=prices[0],
+                    output_price_usd_per_million=prices[1],
+                    estimated_fee_nanos=metered_usage,
+                    is_billable=False,
+                )
+            )
+            reservation.state = "settled"
+            reservation.usage_event_id = usage_event.id
+        else:
+            reservation.state = "pending_usage"
+            reservation.usage_event_id = usage_event.id
+    else:
+        if demo_key.reserved_nanos < reservation.reserved_nanos:
+            raise RuntimeError("Demo usage reservation could not be released.")
+        demo_key.reserved_nanos -= reservation.reserved_nanos
+        reservation.state = "released"
+        reservation.usage_event_id = usage_event.id
 
 
 def safe_token_count(value) -> int | None:
@@ -406,24 +661,58 @@ def reserve_wallet_charge(
     reservation_id = str(uuid4())
     db = SessionLocal()
     try:
-        updated = (
-            db.query(GatewayWallet)
-            .filter(
-                GatewayWallet.api_key_id == api_key_id,
-                GatewayWallet.balance_nanos - GatewayWallet.reserved_nanos
-                >= reserve_nanos,
-            )
-            .update(
-                {
-                    GatewayWallet.reserved_nanos:
-                        GatewayWallet.reserved_nanos + reserve_nanos,
-                },
-                synchronize_session=False,
-            )
+        user_id = (
+            db.query(GatewayAPIKey.user_id)
+            .filter(GatewayAPIKey.id == api_key_id)
+            .scalar()
         )
-        if updated != 1:
-            db.rollback()
-            return None
+        if user_id is None:
+            raise RuntimeError("Wallet reservation references a missing API key.")
+        demo_key = (
+            db.query(GatewayDemoKey)
+            .filter(GatewayDemoKey.api_key_id == api_key_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if demo_key is not None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            api_key_active = (
+                db.query(GatewayAPIKey.is_active)
+                .filter(GatewayAPIKey.id == api_key_id)
+                .scalar()
+            )
+            if (
+                not api_key_active
+                or now >= demo_key.expires_at
+                or demo_key.spent_nanos
+                + demo_key.reserved_nanos
+                + reserve_nanos
+                > demo_key.max_usage_nanos
+            ):
+                db.rollback()
+                return None
+            demo_key.reserved_nanos += reserve_nanos
+        else:
+            _get_or_create_account_wallet(db, user_id)
+            updated = (
+                db.query(GatewayAccountWallet)
+                .filter(
+                    GatewayAccountWallet.user_id == user_id,
+                    GatewayAccountWallet.balance_nanos
+                    - GatewayAccountWallet.reserved_nanos
+                    >= reserve_nanos,
+                )
+                .update(
+                    {
+                        GatewayAccountWallet.reserved_nanos:
+                            GatewayAccountWallet.reserved_nanos + reserve_nanos,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if updated != 1:
+                db.rollback()
+                return None
         db.add(
             GatewayWalletReservation(
                 id=reservation_id,
@@ -770,26 +1059,66 @@ async def verify_api_key(request: Request):
         raise HTTPException(status_code=401, detail="Gateway Error: Missing x-api-key header")
     
     db = SessionLocal()
-    hashed = hash_api_key(api_key)
-    key_record = db.query(GatewayAPIKey).filter(GatewayAPIKey.hashed_key == hashed).first()
-    db.close()
-    
-    if not key_record or not key_record.is_active:
-        raise HTTPException(status_code=401, detail="Gateway Error: Invalid or inactive Client API Key")
+    key_id = None
+    key_name = None
+    key_active = False
+    account_suspended = False
+    rate_limit = None
+    demo_key = None
+    try:
+        hashed = hash_api_key(api_key)
+        key_record = (
+            db.query(GatewayAPIKey)
+            .filter(GatewayAPIKey.hashed_key == hashed)
+            .first()
+        )
+        if key_record is not None:
+            key_id = key_record.id
+            key_name = key_record.label
+            key_active = key_record.is_active
+            account_suspended = owner_ops.is_suspended(db, key_record.user_id)
+            rate_limit = owner_ops.rate_limit_override(db, key_record.user_id)
+            demo_key = (
+                db.query(GatewayDemoKey)
+                .filter(GatewayDemoKey.api_key_id == key_record.id)
+                .one_or_none()
+            )
+    finally:
+        db.close()
 
-    request_count, retry_after = consume_rate_limit(key_record.id)
+    if key_id is None or not key_active:
+        raise HTTPException(status_code=401, detail="Gateway Error: Invalid or inactive Client API Key")
+    if account_suspended:
+        raise HTTPException(status_code=403, detail="Gateway Error: This account is suspended.")
+
+    is_demo = demo_key is not None
+    if is_demo and datetime.now(timezone.utc).replace(tzinfo=None) >= demo_key.expires_at:
+        raise HTTPException(status_code=403, detail="This demo key has expired.")
+    if is_demo:
+        effective_rate_limit = min(
+            OWNER_DEMO_KEY_REQUESTS_PER_MINUTE,
+            rate_limit or OWNER_DEMO_KEY_REQUESTS_PER_MINUTE,
+        )
+    else:
+        effective_rate_limit = rate_limit
+    if effective_rate_limit is None:
+        request_count, retry_after = consume_rate_limit(key_id)
+    else:
+        request_count, retry_after = consume_rate_limit(key_id, limit=effective_rate_limit)
     if request_count is None:
         raise HTTPException(
             status_code=429,
             detail="Gateway request limit exceeded. Retry after the current UTC minute.",
             headers={
                 "Retry-After": str(retry_after),
-                "X-RateLimit-Limit": str(RATE_LIMIT_REQUESTS_PER_MINUTE),
+                "X-RateLimit-Limit": str(
+                    effective_rate_limit or RATE_LIMIT_REQUESTS_PER_MINUTE
+                ),
                 "X-RateLimit-Remaining": "0",
             },
         )
 
-    return {"client_id": key_record.id, "key_name": key_record.label}
+    return {"client_id": key_id, "key_name": key_name, "is_demo": is_demo}
 
 
 async def verify_firebase_user(request: Request) -> dict[str, str]:
@@ -832,6 +1161,20 @@ async def verify_firebase_user(request: Request) -> dict[str, str]:
 
 
 def get_or_create_firebase_user(identity: dict[str, str]) -> User:
+    user = _resolve_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        if owner_ops.is_suspended(db, user.id):
+            raise HTTPException(
+                status_code=403,
+                detail="This account is suspended. Contact support for help.",
+            )
+    finally:
+        db.close()
+    return user
+
+
+def _resolve_firebase_user(identity: dict[str, str]) -> User:
     db = SessionLocal()
     firebase_uid = identity["firebase_uid"]
     email = identity["email"]
@@ -942,7 +1285,15 @@ def _create_paddle_transaction(
     user: User,
     api_key_id: int,
     amount_usd: int,
+    enterprise_key_limit: int | None = None,
 ) -> dict:
+    custom_data = {
+        "gateway_user_id": str(user.id),
+        "gateway_api_key_id": str(api_key_id),
+        "credit_amount_usd": str(amount_usd),
+    }
+    if enterprise_key_limit is not None:
+        custom_data["enterprise_key_limit"] = str(enterprise_key_limit)
     response = requests.post(
         f"{api_origin}/transactions",
         headers={
@@ -952,11 +1303,7 @@ def _create_paddle_transaction(
         json={
             "items": [{"price_id": price_id, "quantity": amount_usd}],
             "collection_mode": "automatic",
-            "custom_data": {
-                "gateway_user_id": str(user.id),
-                "gateway_api_key_id": str(api_key_id),
-                "credit_amount_usd": str(amount_usd),
-            },
+            "custom_data": custom_data,
         },
         timeout=20,
     )
@@ -1032,6 +1379,11 @@ async def get_account(identity: dict = Depends(verify_firebase_user)):
     user = get_or_create_firebase_user(identity)
     db = SessionLocal()
     try:
+        entitlement = (
+            db.query(GatewayEnterpriseEntitlement)
+            .filter(GatewayEnterpriseEntitlement.user_id == user.id)
+            .one_or_none()
+        )
         keys = (
             db.query(GatewayAPIKey)
             .filter(GatewayAPIKey.user_id == user.id)
@@ -1043,6 +1395,9 @@ async def get_account(identity: dict = Depends(verify_firebase_user)):
     return {
         "id": user.id,
         "email": user.email,
+        "max_active_keys": (
+            entitlement.max_active_keys if entitlement is not None else 10
+        ),
         "api_keys": [
             {
                 "id": key.id,
@@ -1092,18 +1447,27 @@ async def create_account_api_key(
 
     db = SessionLocal()
     try:
+        db.query(User).filter(User.id == user.id).with_for_update().one()
+        entitlement = (
+            db.query(GatewayEnterpriseEntitlement)
+            .filter(GatewayEnterpriseEntitlement.user_id == user.id)
+            .one_or_none()
+        )
+        key_limit = entitlement.max_active_keys if entitlement is not None else 10
         active_key_count = (
             db.query(GatewayAPIKey)
+            .outerjoin(GatewayDemoKey, GatewayDemoKey.api_key_id == GatewayAPIKey.id)
             .filter(
                 GatewayAPIKey.user_id == user.id,
                 GatewayAPIKey.is_active.is_(True),
+                GatewayDemoKey.api_key_id.is_(None),
             )
             .count()
         )
-        if active_key_count >= 10:
+        if active_key_count >= key_limit:
             raise HTTPException(
                 status_code=409,
-                detail="An account can have at most 10 active API keys.",
+                detail=f"This account can have at most {key_limit} active API keys.",
             )
         raw_key = f"gw_{secrets.token_urlsafe(32)}"
         api_key = GatewayAPIKey(
@@ -1115,13 +1479,7 @@ async def create_account_api_key(
         )
         db.add(api_key)
         db.flush()
-        db.add(
-            GatewayWallet(
-                api_key_id=api_key.id,
-                balance_nanos=0,
-                reserved_nanos=0,
-            )
-        )
+        account_wallet = _get_or_create_account_wallet(db, user.id)
         db.commit()
         db.refresh(api_key)
         return {
@@ -1131,7 +1489,9 @@ async def create_account_api_key(
             "is_active": api_key.is_active,
             "created_at": api_key.created_at.isoformat() + "Z",
             "warning": "Copy this key now. It cannot be shown again.",
-            "wallet_balance_usd": "0",
+            "account_balance_usd": format(
+                Decimal(account_wallet.balance_nanos) / NANOS_PER_USD, "f"
+            ),
         }
     except Exception:
         db.rollback()
@@ -1158,11 +1518,6 @@ async def revoke_account_api_key(
         )
         if api_key is None:
             raise HTTPException(status_code=404, detail="API key not found.")
-        wallet = (
-            db.query(GatewayWallet)
-            .filter(GatewayWallet.api_key_id == api_key.id)
-            .one_or_none()
-        )
         pending_top_ups = (
             db.query(GatewayPaddleTopUp)
             .filter(
@@ -1171,15 +1526,20 @@ async def revoke_account_api_key(
             )
             .count()
         )
-        if (
-            (wallet is not None and (wallet.balance_nanos != 0 or wallet.reserved_nanos != 0))
-            or pending_top_ups
-        ):
+        pending_reservations = (
+            db.query(GatewayWalletReservation)
+            .filter(
+                GatewayWalletReservation.api_key_id == api_key.id,
+                GatewayWalletReservation.state.in_(("pending", "pending_usage")),
+            )
+            .count()
+        )
+        if pending_top_ups or pending_reservations:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    "This key has wallet funds, reserved usage, or a pending top-up. "
-                    "Resolve its balance before revoking it."
+                    "This key has a pending top-up or unresolved usage. Resolve it "
+                    "before revoking the key."
                 ),
             )
         api_key.is_active = False
@@ -1193,6 +1553,7 @@ async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
     user = get_or_create_firebase_user(identity)
     db = SessionLocal()
     try:
+        _get_or_create_account_wallet(db, user.id)
         keys = (
             db.query(GatewayAPIKey)
             .filter(GatewayAPIKey.user_id == user.id)
@@ -1207,6 +1568,12 @@ async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
             .limit(50)
             .all()
         )
+        entitlement = (
+            db.query(GatewayEnterpriseEntitlement)
+            .filter(GatewayEnterpriseEntitlement.user_id == user.id)
+            .one_or_none()
+        )
+        db.commit()
     finally:
         db.close()
 
@@ -1224,6 +1591,9 @@ async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
         "minimum_top_up_usd": 5,
         "maximum_top_up_usd": 500,
         "unit_price_model": "One USD credit per one USD purchased.",
+        "enterprise_key_limit": (
+            entitlement.max_active_keys if entitlement is not None else 10
+        ),
         "keys": [
             {
                 "id": key.id,
@@ -1259,6 +1629,16 @@ async def create_account_billing_checkout(
     identity: dict = Depends(verify_firebase_user),
 ):
     user = get_or_create_firebase_user(identity)
+    if payload.enterprise_key_limit is not None:
+        expected_amount = {200: 100, 1000: 500}[payload.enterprise_key_limit]
+        if payload.amount_usd != expected_amount:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The {payload.enterprise_key_limit}-key enterprise plan "
+                    f"requires a ${expected_amount} prepaid purchase."
+                ),
+            )
     db = SessionLocal()
     try:
         api_key = (
@@ -1275,20 +1655,8 @@ async def create_account_billing_checkout(
                 status_code=404,
                 detail="An active API key owned by this account is required.",
             )
-        if (
-            db.query(GatewayWallet)
-            .filter(GatewayWallet.api_key_id == api_key.id)
-            .one_or_none()
-            is None
-        ):
-            db.add(
-                GatewayWallet(
-                    api_key_id=api_key.id,
-                    balance_nanos=0,
-                    reserved_nanos=0,
-                )
-            )
-            db.commit()
+        _get_or_create_account_wallet(db, user.id)
+        db.commit()
     finally:
         db.close()
 
@@ -1305,6 +1673,7 @@ async def create_account_billing_checkout(
             user,
             payload.api_key_id,
             payload.amount_usd,
+            payload.enterprise_key_limit,
         )
     except requests.RequestException as exc:
         status = exc.response.status_code if exc.response is not None else None
@@ -1335,6 +1704,17 @@ async def create_account_billing_checkout(
                 status="pending",
             )
         )
+        if payload.enterprise_key_limit is not None:
+            db.add(
+                GatewayEnterprisePlanPurchase(
+                    paddle_transaction_id=transaction["id"],
+                    user_id=user.id,
+                    api_key_id=payload.api_key_id,
+                    amount_nanos=payload.amount_usd * NANOS_PER_USD,
+                    max_active_keys=payload.enterprise_key_limit,
+                    status="pending",
+                )
+            )
         db.commit()
     except Exception:
         db.rollback()
@@ -1379,6 +1759,7 @@ async def receive_paddle_webhook(request: Request):
     transaction_id = data.get("id")
     custom_data = data.get("custom_data")
     items = data.get("items")
+    details = data.get("details")
     if (
         not isinstance(transaction_id, str)
         or data.get("status") != "completed"
@@ -1387,6 +1768,7 @@ async def receive_paddle_webhook(request: Request):
         or not isinstance(items, list)
         or len(items) != 1
         or not isinstance(items[0], dict)
+        or not isinstance(details, dict)
     ):
         raise HTTPException(status_code=400, detail="Invalid completed Paddle transaction.")
 
@@ -1400,6 +1782,11 @@ async def receive_paddle_webhook(request: Request):
         custom_amount = int(custom_data.get("credit_amount_usd"))
         custom_user_id = int(custom_data.get("gateway_user_id"))
         custom_key_id = int(custom_data.get("gateway_api_key_id"))
+        enterprise_key_limit = (
+            int(custom_data["enterprise_key_limit"])
+            if "enterprise_key_limit" in custom_data
+            else None
+        )
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid Paddle checkout metadata.")
     if (
@@ -1409,6 +1796,47 @@ async def receive_paddle_webhook(request: Request):
         or item_price_id != price_id
     ):
         raise HTTPException(status_code=400, detail="Paddle transaction does not match a valid top-up.")
+    if enterprise_key_limit not in (None, 200, 1000):
+        raise HTTPException(status_code=400, detail="Invalid enterprise plan metadata.")
+    if enterprise_key_limit is not None and custom_amount != {
+        200: 100,
+        1000: 500,
+    }[enterprise_key_limit]:
+        raise HTTPException(
+            status_code=400,
+            detail="Enterprise plan metadata does not match the prepaid amount.",
+        )
+    totals = details.get("totals")
+    item_totals = item.get("totals")
+    if not isinstance(totals, dict) or not isinstance(item_totals, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Paddle transaction totals are missing.",
+        )
+    try:
+        pre_tax_subtotal = int(item_totals.get("subtotal"))
+        item_discount = int(item_totals.get("discount"))
+        transaction_subtotal = int(totals.get("subtotal"))
+        transaction_discount = int(totals.get("discount"))
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail="Paddle transaction totals are invalid.",
+        )
+    expected_subtotal = custom_amount * 100
+    if (
+        pre_tax_subtotal != expected_subtotal
+        or transaction_subtotal != expected_subtotal
+        or item_discount != 0
+        or transaction_discount != 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Paddle transaction amount does not match its prepaid credit "
+                "before tax."
+            ),
+        )
 
     db = SessionLocal()
     try:
@@ -1419,10 +1847,25 @@ async def receive_paddle_webhook(request: Request):
             .one_or_none()
         )
         if top_up is None:
-            logger.warning("Ignoring completed Paddle transaction without a local checkout.")
-            return {"received": True, "credited": False}
+            logger.warning(
+                "Paddle transaction completion arrived before its local checkout "
+                "record; asking Paddle to retry."
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Checkout record is not available yet; retry this webhook.",
+                headers={"Retry-After": "5"},
+            )
         if top_up.status == "completed":
             return {"received": True, "credited": True, "duplicate": True}
+        plan_purchase = (
+            db.query(GatewayEnterprisePlanPurchase)
+            .filter(
+                GatewayEnterprisePlanPurchase.paddle_transaction_id == transaction_id
+            )
+            .with_for_update()
+            .one_or_none()
+        )
         if (
             top_up.user_id != custom_user_id
             or top_up.api_key_id != custom_key_id
@@ -1431,6 +1874,24 @@ async def receive_paddle_webhook(request: Request):
             raise HTTPException(
                 status_code=400,
                 detail="Paddle transaction metadata does not match its checkout.",
+            )
+        if enterprise_key_limit is None:
+            if plan_purchase is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Paddle enterprise plan metadata is missing.",
+                )
+        elif (
+            plan_purchase is None
+            or plan_purchase.user_id != top_up.user_id
+            or plan_purchase.api_key_id != top_up.api_key_id
+            or plan_purchase.amount_nanos != top_up.amount_nanos
+            or plan_purchase.max_active_keys != enterprise_key_limit
+            or plan_purchase.status != "pending"
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Paddle enterprise plan does not match its pending purchase.",
             )
         api_key = (
             db.query(GatewayAPIKey)
@@ -1442,20 +1903,7 @@ async def receive_paddle_webhook(request: Request):
         )
         if api_key is None:
             raise RuntimeError("Paddle top-up references a missing customer API key.")
-        wallet = (
-            db.query(GatewayWallet)
-            .filter(GatewayWallet.api_key_id == top_up.api_key_id)
-            .with_for_update()
-            .one_or_none()
-        )
-        if wallet is None:
-            wallet = GatewayWallet(
-                api_key_id=top_up.api_key_id,
-                balance_nanos=0,
-                reserved_nanos=0,
-            )
-            db.add(wallet)
-            db.flush()
+        wallet = _get_or_create_account_wallet(db, top_up.user_id)
 
         wallet.balance_nanos += top_up.amount_nanos
         db.add(
@@ -1466,6 +1914,29 @@ async def receive_paddle_webhook(request: Request):
                 balance_after_nanos=wallet.balance_nanos,
             )
         )
+        if plan_purchase is not None:
+            entitlement = (
+                db.query(GatewayEnterpriseEntitlement)
+                .filter(GatewayEnterpriseEntitlement.user_id == top_up.user_id)
+                .with_for_update()
+                .one_or_none()
+            )
+            if entitlement is None:
+                db.add(
+                    GatewayEnterpriseEntitlement(
+                        user_id=top_up.user_id,
+                        max_active_keys=plan_purchase.max_active_keys,
+                    )
+                )
+            else:
+                entitlement.max_active_keys = max(
+                    entitlement.max_active_keys,
+                    plan_purchase.max_active_keys,
+                )
+            plan_purchase.status = "completed"
+            plan_purchase.completed_at = datetime.now(timezone.utc).replace(
+                tzinfo=None
+            )
         top_up.status = "completed"
         top_up.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.commit()
@@ -1515,13 +1986,13 @@ async def get_account_wallet(identity: dict = Depends(verify_firebase_user)):
     user = get_or_create_firebase_user(identity)
     db = SessionLocal()
     try:
-        wallets = (
-            db.query(GatewayWallet)
-            .join(GatewayAPIKey, GatewayWallet.api_key_id == GatewayAPIKey.id)
+        wallet = _get_or_create_account_wallet(db, user.id)
+        key_ids = [
+            key_id
+            for (key_id,) in db.query(GatewayAPIKey.id)
             .filter(GatewayAPIKey.user_id == user.id)
             .all()
-        )
-        key_ids = [wallet.api_key_id for wallet in wallets]
+        ]
         key_labels = {
             key.id: key.label
             for key in db.query(GatewayAPIKey)
@@ -1547,11 +2018,12 @@ async def get_account_wallet(identity: dict = Depends(verify_firebase_user)):
             if key_ids
             else 0
         )
+        balance_nanos = wallet.balance_nanos
+        reserved_nanos = wallet.reserved_nanos
+        db.commit()
     finally:
         db.close()
 
-    balance_nanos = sum(wallet.balance_nanos for wallet in wallets)
-    reserved_nanos = sum(wallet.reserved_nanos for wallet in wallets)
     return {
         "currency": "USD",
         "balance_usd": format(Decimal(balance_nanos) / NANOS_PER_USD, "f"),
@@ -1579,17 +2051,408 @@ async def get_account_wallet(identity: dict = Depends(verify_firebase_user)):
     }
 
 
+async def verify_owner(identity: dict = Depends(verify_firebase_user)) -> dict:
+    if identity["email"] not in owner_ops.owner_emails():
+        raise HTTPException(status_code=403, detail="Owner access required.")
+    return identity
+
+
+def _owner_db_call(fn):
+    db = SessionLocal()
+    try:
+        return fn(db)
+    except owner_ops.OwnerActionError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@app.get("/owner/me")
+def owner_me(owner: dict = Depends(verify_owner)):
+    return {"email": owner["email"]}
+
+
+@app.get("/owner/demo-keys")
+def owner_list_demo_keys(owner: dict = Depends(verify_owner)):
+    user = get_or_create_firebase_user(owner)
+    return _owner_db_call(lambda db: owner_ops.list_demo_keys(db, user.id))
+
+
+@app.post("/owner/demo-keys", status_code=201)
+def owner_create_demo_key(
+    payload: OwnerDemoKeyRequest,
+    owner: dict = Depends(verify_owner),
+):
+    label = payload.label.strip()
+    if not label:
+        raise HTTPException(status_code=400, detail="Demo key label cannot be blank.")
+    user = get_or_create_firebase_user(owner)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    expires_at = now + OWNER_DEMO_KEY_LIFETIME
+    raw_key = f"gw_{secrets.token_urlsafe(32)}"
+    db = SessionLocal()
+    try:
+        db.query(User).filter(User.id == user.id).with_for_update().one()
+        active_demos = (
+            db.query(GatewayDemoKey)
+            .join(GatewayAPIKey, GatewayAPIKey.id == GatewayDemoKey.api_key_id)
+            .filter(
+                GatewayAPIKey.user_id == user.id,
+                GatewayAPIKey.is_active.is_(True),
+                GatewayDemoKey.expires_at > now,
+            )
+            .count()
+        )
+        if active_demos >= OWNER_DEMO_KEY_MAX_ACTIVE:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"At most {OWNER_DEMO_KEY_MAX_ACTIVE} active demo keys are "
+                    "allowed at a time."
+                ),
+            )
+        api_key = GatewayAPIKey(
+            user_id=user.id,
+            hashed_key=hash_api_key(raw_key),
+            token_balance=0,
+            is_active=True,
+            label=f"DEMO: {label}"[:80],
+        )
+        db.add(api_key)
+        db.flush()
+        db.add(
+            GatewayDemoKey(
+                api_key_id=api_key.id,
+                created_by_email=owner["email"],
+                max_usage_nanos=OWNER_DEMO_KEY_USAGE_CAP_NANOS,
+                expires_at=expires_at,
+            )
+        )
+        owner_ops.record_audit(
+            db,
+            owner["email"],
+            "create_demo_key",
+            user.id,
+            f"demo key {api_key.id}; expires {expires_at.isoformat()}Z",
+        )
+        db.commit()
+        return {
+            "api_key_id": api_key.id,
+            "label": api_key.label,
+            "api_key": raw_key,
+            "created_at": now.isoformat() + "Z",
+            "expires_at": expires_at.isoformat() + "Z",
+            "max_usage_usd": format(
+                Decimal(OWNER_DEMO_KEY_USAGE_CAP_NANOS) / NANOS_PER_USD, "f"
+            ),
+            "requests_per_minute": OWNER_DEMO_KEY_REQUESTS_PER_MINUTE,
+            "warning": (
+                "Copy this key now; it cannot be shown again. Demo requests require "
+                "the caller's own Anthropic API key. Relay usage fees are waived."
+            ),
+        }
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@app.post("/owner/demo-keys/{api_key_id}/revoke")
+def owner_revoke_demo_key(
+    api_key_id: int,
+    owner: dict = Depends(verify_owner),
+):
+    user = get_or_create_firebase_user(owner)
+    _owner_db_call(
+        lambda db: owner_ops.revoke_demo_key(
+            db, owner["email"], user.id, api_key_id
+        )
+    )
+    return {"revoked": True}
+
+
+@app.get("/owner/overview")
+def owner_overview(owner: dict = Depends(verify_owner)):
+    return _owner_db_call(owner_ops.overview)
+
+
+@app.get("/owner/users")
+def owner_list_users(
+    q: str = "",
+    status: Literal["all", "active", "suspended"] = "all",
+    sort: Literal["newest", "oldest", "email"] = "newest",
+    limit: int = 25,
+    offset: int = 0,
+    owner: dict = Depends(verify_owner),
+):
+    return _owner_db_call(
+        lambda db: owner_ops.list_users(
+            db,
+            q[:200],
+            status,
+            sort,
+            max(1, min(limit, 100)),
+            max(0, offset),
+        )
+    )
+
+
+@app.get("/owner/users/{user_id}")
+def owner_user_detail(user_id: int, owner: dict = Depends(verify_owner)):
+    return _owner_db_call(lambda db: owner_ops.user_detail(db, user_id))
+
+
+@app.post("/owner/users/{user_id}/suspension")
+def owner_set_suspension(
+    user_id: int,
+    payload: OwnerSuspendRequest,
+    owner: dict = Depends(verify_owner),
+):
+    if payload.suspended and user_id in _owner_user_ids(owner["email"]):
+        raise HTTPException(status_code=409, detail="You cannot suspend your own account.")
+    _owner_db_call(
+        lambda db: owner_ops.set_suspension(
+            db, owner["email"], user_id, payload.suspended, payload.reason
+        )
+    )
+    return {"is_suspended": payload.suspended}
+
+
+@app.post("/owner/users/{user_id}/notes")
+def owner_set_notes(
+    user_id: int,
+    payload: OwnerNotesRequest,
+    owner: dict = Depends(verify_owner),
+):
+    _owner_db_call(
+        lambda db: owner_ops.set_notes(db, owner["email"], user_id, payload.notes)
+    )
+    return {"saved": True}
+
+
+@app.post("/owner/users/{user_id}/balance")
+def owner_adjust_balance(
+    user_id: int,
+    payload: OwnerAdjustBalanceRequest,
+    owner: dict = Depends(verify_owner),
+):
+    def action(db):
+        wallet = _get_or_create_account_wallet(db, user_id)
+        return owner_ops.adjust_balance(
+            db,
+            owner["email"],
+            user_id,
+            wallet,
+            payload.direction,
+            payload.amount_usd,
+            payload.reason,
+        )
+
+    db = SessionLocal()
+    try:
+        if db.query(User.id).filter(User.id == user_id).one_or_none() is None:
+            raise HTTPException(status_code=404, detail="User not found.")
+    finally:
+        db.close()
+    return _owner_db_call(action)
+
+
+@app.post("/owner/users/{user_id}/key-limit")
+def owner_set_key_limit(
+    user_id: int,
+    payload: OwnerKeyLimitRequest,
+    owner: dict = Depends(verify_owner),
+):
+    _owner_db_call(
+        lambda db: owner_ops.set_key_limit(
+            db, owner["email"], user_id, payload.max_active_keys
+        )
+    )
+    return {"max_active_keys": payload.max_active_keys}
+
+
+@app.post("/owner/users/{user_id}/keys/{key_id}")
+def owner_set_key_state(
+    user_id: int,
+    key_id: int,
+    payload: OwnerKeyStateRequest,
+    owner: dict = Depends(verify_owner),
+):
+    _owner_db_call(
+        lambda db: owner_ops.set_key_active(
+            db, owner["email"], user_id, key_id, payload.is_active
+        )
+    )
+    return {"is_active": payload.is_active}
+
+
+@app.post("/owner/users/{user_id}/rate-limit")
+def owner_set_rate_limit(
+    user_id: int,
+    payload: OwnerRateLimitRequest,
+    owner: dict = Depends(verify_owner),
+):
+    _owner_db_call(
+        lambda db: owner_ops.set_rate_limit(
+            db, owner["email"], user_id, payload.requests_per_minute
+        )
+    )
+    return {"requests_per_minute": payload.requests_per_minute}
+
+
+@app.get("/owner/users.csv")
+def owner_users_csv(owner: dict = Depends(verify_owner)):
+    content = _owner_db_call(owner_ops.users_csv)
+    return Response(
+        content,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="relay-users.csv"'},
+    )
+
+
+@app.get("/owner/payments")
+def owner_payments(
+    status: Literal["all", "pending", "completed"] = "all",
+    limit: int = 50,
+    offset: int = 0,
+    owner: dict = Depends(verify_owner),
+):
+    return _owner_db_call(
+        lambda db: owner_ops.list_payments(
+            db, status, max(1, min(limit, 100)), max(0, offset)
+        )
+    )
+
+
+@app.get("/owner/activity")
+def owner_activity(
+    errors_only: bool = False,
+    user_id: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    owner: dict = Depends(verify_owner),
+):
+    return _owner_db_call(
+        lambda db: owner_ops.list_activity(
+            db, errors_only, user_id, max(1, min(limit, 200)), max(0, offset)
+        )
+    )
+
+
+@app.get("/owner/feedback")
+def owner_list_feedback(
+    state: Literal["open", "resolved", "all"] = "open",
+    limit: int = 50,
+    offset: int = 0,
+    owner: dict = Depends(verify_owner),
+):
+    return _owner_db_call(
+        lambda db: owner_ops.list_feedback(
+            db, state, max(1, min(limit, 100)), max(0, offset)
+        )
+    )
+
+
+@app.post("/owner/feedback/{feedback_id}")
+def owner_set_feedback(
+    feedback_id: int,
+    payload: OwnerFeedbackRequest,
+    owner: dict = Depends(verify_owner),
+):
+    _owner_db_call(
+        lambda db: owner_ops.set_feedback_resolved(
+            db, owner["email"], feedback_id, payload.is_resolved
+        )
+    )
+    return {"is_resolved": payload.is_resolved}
+
+
+@app.get("/owner/audit")
+def owner_audit(
+    limit: int = 100,
+    offset: int = 0,
+    owner: dict = Depends(verify_owner),
+):
+    return _owner_db_call(
+        lambda db: owner_ops.list_audit(db, max(1, min(limit, 200)), max(0, offset))
+    )
+
+
+def _owner_user_ids(email: str) -> set[int]:
+    db = SessionLocal()
+    try:
+        return {
+            user_id
+            for (user_id,) in db.query(User.id).filter(User.email == email).all()
+        }
+    finally:
+        db.close()
+
+
 @app.get("/wallet")
 async def get_wallet(auth: dict = Depends(verify_api_key)):
     db = SessionLocal()
     try:
-        wallet = (
-            db.query(GatewayWallet)
-            .filter(GatewayWallet.api_key_id == auth["client_id"])
-            .one_or_none()
+        if auth.get("is_demo"):
+            demo = (
+                db.query(GatewayDemoKey)
+                .filter(GatewayDemoKey.api_key_id == auth["client_id"])
+                .one_or_none()
+            )
+            if demo is None:
+                raise RuntimeError("Demo key allowance record is missing.")
+            pending_usage = (
+                db.query(GatewayWalletReservation)
+                .filter(
+                    GatewayWalletReservation.api_key_id == auth["client_id"],
+                    GatewayWalletReservation.state == "pending_usage",
+                )
+                .count()
+            )
+            return {
+                "currency": "USD",
+                "demo_key": True,
+                "balance_usd": "0",
+                "max_usage_usd": format(
+                    Decimal(demo.max_usage_nanos) / NANOS_PER_USD, "f"
+                ),
+                "spent_usage_usd": format(
+                    Decimal(demo.spent_nanos) / NANOS_PER_USD, "f"
+                ),
+                "reserved_usd": format(
+                    Decimal(demo.reserved_nanos) / NANOS_PER_USD, "f"
+                ),
+                "available_usd": format(
+                    Decimal(
+                        max(
+                            0,
+                            demo.max_usage_nanos
+                            - demo.spent_nanos
+                            - demo.reserved_nanos,
+                        )
+                    )
+                    / NANOS_PER_USD,
+                    "f",
+                ),
+                "pending_usage_reconciliation": pending_usage,
+                "recent_transactions": [],
+                "top_ups_enabled": False,
+            }
+        user_id = (
+            db.query(GatewayAPIKey.user_id)
+            .filter(GatewayAPIKey.id == auth["client_id"])
+            .scalar()
         )
-        balance_nanos = wallet.balance_nanos if wallet else 0
-        reserved_nanos = wallet.reserved_nanos if wallet else 0
+        if user_id is None:
+            raise RuntimeError("Wallet references a missing API key.")
+        wallet = _get_or_create_account_wallet(db, user_id)
+        balance_nanos = wallet.balance_nanos
+        reserved_nanos = wallet.reserved_nanos
         transactions = (
             db.query(GatewayWalletTransaction)
             .filter(GatewayWalletTransaction.api_key_id == auth["client_id"])
@@ -1605,6 +2468,7 @@ async def get_wallet(auth: dict = Depends(verify_api_key)):
             )
             .count()
         )
+        db.commit()
     finally:
         db.close()
 
@@ -1867,6 +2731,12 @@ async def openai_compatible_chat_endpoint(
     request: Request,
     auth: dict = Depends(verify_api_key),
 ):
+    if auth.get("is_demo"):
+        record_usage(auth["client_id"], "failed", 403)
+        raise HTTPException(
+            status_code=403,
+            detail="Demo keys support Anthropic Messages requests at /v1/messages only.",
+        )
     provider = request.headers.get("x-provider", "").strip().lower()
     provider_api_key = request.headers.get("x-provider-api-key", "").strip()
     endpoint = OPENAI_COMPATIBLE_CHAT_ENDPOINTS.get(provider)
@@ -1899,6 +2769,7 @@ async def openai_compatible_chat_endpoint(
     if (
         not isinstance(messages, list)
         or not messages
+        or len(messages) > MAX_CHAT_MESSAGES
         or not all(isinstance(message, dict) for message in messages)
     ):
         record_usage(auth["client_id"], "failed", 400)
@@ -2101,6 +2972,11 @@ async def openai_compatible_chat_endpoint(
             f"{provider}/{target_model}",
             routing["tier"],
         )
+        if auth.get("is_demo"):
+            raise HTTPException(
+                status_code=429,
+                detail="Demo usage allowance is exhausted or too small for this request.",
+            )
         raise HTTPException(
             status_code=402,
             detail="Insufficient prepaid USD wallet balance for this request.",
@@ -2248,6 +3124,17 @@ async def openai_compatible_chat_endpoint(
 async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
     provider_api_key = request.headers.get("x-provider-api-key", "").strip()
     requested_provider = request.headers.get("x-provider", "").strip().lower()
+    if auth.get("is_demo") and (
+        requested_provider != "anthropic" or not provider_api_key
+    ):
+        record_usage(auth["client_id"], "failed", 400)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Demo keys require the caller's own Anthropic API key with "
+                "x-provider: anthropic and x-provider-api-key."
+            ),
+        )
     if provider_api_key and requested_provider != "anthropic":
         record_usage(auth["client_id"], "failed", 400)
         raise HTTPException(
@@ -2546,6 +3433,11 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
         record_usage(
             auth["client_id"], "failed", 402, target_model, analysis["complexity"]
         )
+        if auth.get("is_demo"):
+            raise HTTPException(
+                status_code=429,
+                detail="Demo usage allowance is exhausted or too small for this request.",
+            )
         raise HTTPException(
             status_code=402,
             detail="Insufficient prepaid USD wallet balance for this request.",

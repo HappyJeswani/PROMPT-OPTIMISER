@@ -163,11 +163,30 @@ class GatewayChargeEstimate(Base):
 
 
 class GatewayWallet(Base):
+    # Retained for the one-time migration of balances from the former per-key model.
     __tablename__ = "gateway_wallets"
 
     api_key_id = Column(
         Integer,
         ForeignKey("gateway_api_keys.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    balance_nanos = Column(BigInteger, nullable=False, default=0)
+    reserved_nanos = Column(BigInteger, nullable=False, default=0)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        onupdate=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
+class GatewayAccountWallet(Base):
+    __tablename__ = "gateway_account_wallets"
+
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
         primary_key=True,
     )
     balance_nanos = Column(BigInteger, nullable=False, default=0)
@@ -205,6 +224,26 @@ class GatewayWalletReservation(Base):
         Integer,
         ForeignKey("gateway_usage_events.id", ondelete="SET NULL"),
         nullable=True,
+    )
+
+
+class GatewayDemoKey(Base):
+    __tablename__ = "gateway_demo_keys"
+
+    api_key_id = Column(
+        Integer,
+        ForeignKey("gateway_api_keys.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_by_email = Column(String, nullable=False)
+    max_usage_nanos = Column(BigInteger, nullable=False)
+    spent_nanos = Column(BigInteger, nullable=False, default=0)
+    reserved_nanos = Column(BigInteger, nullable=False, default=0)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
     )
 
 
@@ -252,6 +291,40 @@ class GatewayPaddleTopUp(Base):
     completed_at = Column(DateTime, nullable=True)
 
 
+class GatewayEnterpriseEntitlement(Base):
+    __tablename__ = "gateway_enterprise_entitlements"
+
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    max_active_keys = Column(Integer, nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        onupdate=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
+class GatewayEnterprisePlanPurchase(Base):
+    __tablename__ = "gateway_enterprise_plan_purchases"
+
+    paddle_transaction_id = Column(String, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    api_key_id = Column(Integer, ForeignKey("gateway_api_keys.id"), nullable=False)
+    amount_nanos = Column(BigInteger, nullable=False)
+    max_active_keys = Column(Integer, nullable=False)
+    status = Column(String, nullable=False, default="pending")
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+    completed_at = Column(DateTime, nullable=True)
+
+
 class GatewayFeedback(Base):
     __tablename__ = "gateway_feedback"
 
@@ -285,6 +358,67 @@ class GatewayRateLimitBucket(Base):
     )
     window_start = Column(DateTime, nullable=False)
     request_count = Column(Integer, nullable=False)
+
+
+class GatewayAccountStatus(Base):
+    """Owner-controlled account state. Absence of a row means a normal account."""
+
+    __tablename__ = "gateway_account_statuses"
+
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    is_suspended = Column(Boolean, nullable=False, default=False)
+    suspension_reason = Column(String(500), nullable=True)
+    owner_notes = Column(String(4000), nullable=True)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
+class GatewayRateLimitOverride(Base):
+    """Per-account requests-per-minute override set by the owner."""
+
+    __tablename__ = "gateway_rate_limit_overrides"
+
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    requests_per_minute = Column(Integer, nullable=False)
+
+
+class GatewayFeedbackStatus(Base):
+    __tablename__ = "gateway_feedback_statuses"
+
+    feedback_id = Column(
+        Integer,
+        ForeignKey("gateway_feedback.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    is_resolved = Column(Boolean, nullable=False, default=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
+class GatewayOwnerAuditLog(Base):
+    __tablename__ = "gateway_owner_audit_logs"
+
+    id = Column(Integer, primary_key=True)
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+        index=True,
+    )
+    actor_email = Column(String, nullable=False)
+    action = Column(String, nullable=False)
+    target_user_id = Column(Integer, nullable=True, index=True)
+    details = Column(String(2000), nullable=True)
 
 
 class GroqOptimizerMonthlyBudget(Base):
