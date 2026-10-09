@@ -55,9 +55,23 @@ deployment key:
    `https://your-dashboard.vercel.app`, without a trailing slash). Set the
    Render `FRONTEND_ORIGINS` variable to that exact origin and redeploy the
    backend. Add additional comma-separated origins only when needed.
-4. Open the Vercel site, connect the deployment key, and send a small test
-   request through the gateway. New events will appear in that deployment's
-   analytics; local analytics are not migrated.
+4. In Vercel, configure `NEXT_PUBLIC_FIREBASE_API_KEY`,
+   `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, and
+   `NEXT_PUBLIC_FIREBASE_APP_ID` for Production, then redeploy. These values
+   identify the Firebase web app; the separate Firebase service-account JSON
+   stays server-side in Render.
+5. Open the site root to view the public landing page, select **Create
+   account**, and verify the email before signing in. The dashboard requires a
+   Firebase-authenticated account; create a gateway key from **API keys**.
+   The **Analytics** page shows requests made through keys owned by that
+   account. Local users, keys, and analytics are not migrated.
+6. **Billing** shows wallet balances and top-up history. Sandbox checkout is
+   available only after the four Paddle variables below are configured on
+   Render and the webhook is subscribed. Test checkout and webhook crediting
+   with a sandbox transaction before using customer funds.
+7. **Feedback** accepts authenticated bug reports, ideas, and billing
+   questions. Confirm that the deployed backend's CORS origin and Firebase
+   authorized domain both exactly match the Vercel production domain.
 
 ## Important free-tier limits
 
@@ -89,13 +103,42 @@ an account to its API keys. Authenticated users can create up to 10 active keys
 and revoke their own keys; plaintext key material is shown only at creation.
 Account-scoped analytics and wallet endpoints aggregate only keys owned by the
 signed-in Firebase account. New keys start with a zero USD wallet. Firebase
-Authentication does not fund wallets: payment processing, wallet top-ups, an
-operator funding workflow, and automated reconciliation are still not
-implemented. Generation therefore returns HTTP 402 until a wallet is funded
-through a secure, controlled process.
-Do not expose the gateway to customers or claim that it is ready to accept
-payments until funding, payment fulfillment, reconciliation, and operational
-monitoring are implemented and tested.
+Authentication does not fund wallets. The Paddle sandbox top-up integration
+uses server-created transactions and credits the selected key only after a
+signature-verified `transaction.completed` webhook. The transaction is matched
+to the locally recorded user, key, amount, USD currency, and configured
+one-dollar credit price; duplicate completion events cannot credit twice.
+Top-ups are whole-dollar amounts from $5 through $500. Revoke is blocked while
+a key has a nonzero wallet balance, reserved funds, or a pending top-up.
+Refund/chargeback handling and live Paddle payments must be verified before
+launching paid access.
+
+To configure sandbox checkout on Render, set `PADDLE_ENVIRONMENT=sandbox`,
+`PADDLE_API_KEY` to a sandbox API key, `PADDLE_CREDIT_PRICE_ID` to a one-time
+USD price of $1.00 per unit, and `PADDLE_WEBHOOK_SECRET` to the secret for a
+Paddle notification destination subscribed to `transaction.completed` at
+`https://<render-service>.onrender.com/webhooks/paddle`. The customer selects
+an integer quantity from 5 to 500; each unit is one dollar of gateway wallet
+credit. Paddle may collect applicable taxes in addition to that credit amount.
+Keep all API and webhook secrets only in Render. `GET /account/billing` reports
+the account's top-up history; `POST /account/billing/checkout` creates a
+customer-owned checkout. Only the signed Paddle webhook can add a wallet
+credit.
+
+The frontend routes are `/` (public landing page), `/login` (email/password
+and Google sign-in/sign-up), `/dashboard` (usage overview), and
+`/dashboard/keys`, `/dashboard/billing`, `/dashboard/analytics`, and
+`/dashboard/feedback` (authenticated account pages). A signed-out visitor to
+an account page is redirected to `/login`. The public landing and account UI
+are customer-facing, but the site still needs operator-provided business
+identity, support contact, and reviewed privacy, terms, refund, and dispute
+policies before being presented as a production-ready paid service. Do not
+publish invented or placeholder legal details.
+
+Do not enable live checkout or expose paid usage to customers until Paddle
+approves the business, live credentials and webhook are configured, refunds
+and disputes have an operator process, and deployed end-to-end payment and
+wallet reconciliation tests have passed.
 
 To enable account sign-in, create a Firebase project and web app; enable Email /
 Password and Google in Firebase Authentication; configure the Vercel frontend

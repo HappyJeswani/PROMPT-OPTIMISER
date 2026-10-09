@@ -1,0 +1,70 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+import { API_BASE, useAccountSession, type AccountAPIKey } from "../../../lib/account-session";
+
+type CreatedKey = { id: number; label: string; api_key: string; warning: string };
+
+export default function KeysPage() {
+  const { user, account, refreshAccount } = useAccountSession();
+  const [label, setLabel] = useState("");
+  const [createdKey, setCreatedKey] = useState<CreatedKey | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function createKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!user) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const token = await user.getIdToken();
+      const response = await fetch(`${API_BASE}/account/keys`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ label: label.trim() || "My API key" }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || `Key creation failed (${response.status})`);
+      setCreatedKey(payload as CreatedKey);
+      setLabel("");
+      await refreshAccount();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not create an API key.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeKey(key: AccountAPIKey) {
+    if (!user || !window.confirm(`Revoke "${key.label || "API key"}"? This cannot be undone.`)) return;
+    setError("");
+    setNotice("");
+    try {
+      const token = await user.getIdToken();
+      const response = await fetch(`${API_BASE}/account/keys/${key.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.detail || `Key revocation failed (${response.status})`);
+      if (createdKey?.id === key.id) setCreatedKey(null);
+      await refreshAccount();
+      setNotice("API key revoked.");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not revoke this API key.");
+    }
+  }
+
+  return <section className="page-section">
+    <div className="page-heading"><div className="eyebrow">ACCESS CONTROL</div><h1>API keys</h1><p>Create separate keys for your apps and revoke them whenever you need.</p></div>
+    <section className="account-panel">
+      <div className="account-panel-heading"><div><div className="eyebrow">NEW CREDENTIAL</div><h2>Create an API key</h2></div></div>
+      <form className="account-key-form" onSubmit={(event) => void createKey(event)}><label>Key label<input maxLength={80} placeholder="e.g. Germany demo" value={label} onChange={(event) => setLabel(event.target.value)} /></label><button className="primary-button" type="submit" disabled={busy}>{busy ? "Creating…" : "Create key"} <span>+</span></button></form>
+      {createdKey && <div className="new-key-notice"><strong>Copy this key now. It will not be shown again.</strong><code>{createdKey.api_key}</code><span>{createdKey.warning}</span><button className="secondary-button" type="button" onClick={() => void navigator.clipboard.writeText(createdKey.api_key).then(() => setNotice("API key copied.")).catch(() => setError("Clipboard access failed. Select and copy the key directly."))}>Copy key</button></div>}
+      {error && <p className="account-error" role="alert">{error}</p>}{notice && <p className="account-success" role="status">{notice}</p>}
+    </section>
+    <section className="account-panel"><div className="account-panel-heading"><div><div className="eyebrow">YOUR CREDENTIALS</div><h2>{account?.api_keys.length ?? 0} keys</h2></div></div>
+      {account?.api_keys.length ? <div className="account-key-list">{account.api_keys.map((key) => <div className="account-key-row" key={key.id}><div><strong>{key.label || "API key"}</strong><span>Created {new Date(key.created_at).toLocaleDateString()} · {key.is_active ? "Active" : "Revoked"}</span></div>{key.is_active && <button className="text-button danger-button" type="button" onClick={() => void revokeKey(key)}>Revoke</button>}</div>)}</div> : <p className="account-muted">You have not created an API key yet.</p>}
+    </section>
+  </section>;
+}

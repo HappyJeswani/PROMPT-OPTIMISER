@@ -1,13 +1,17 @@
 import os
 import logging
 import math
+import hashlib
+import hmac
 import httpx
 import requests
 import json
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from uuid import uuid4
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -21,6 +25,8 @@ from models import (
     GatewayAPIKey,
     GatewayChargeEstimate,
     FirebaseAccount,
+    GatewayFeedback,
+    GatewayPaddleTopUp,
     GatewayRateLimitBucket,
     GatewayUsageEvent,
     GatewayWallet,
@@ -79,10 +85,28 @@ class OptimizerMonthlyBudgetExceeded(RuntimeError):
     pass
 
 
+class PaddleConfigurationError(RuntimeError):
+    pass
+
+
 class CreateAPIKeyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(default="My API key", min_length=1, max_length=80)
+
+
+class CreatePaddleCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key_id: int = Field(gt=0)
+    amount_usd: int = Field(ge=5, le=500)
+
+
+class CreateFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category: str = Field(pattern="^(bug|idea|billing|other)$")
+    message: str = Field(min_length=10, max_length=4000)
 
 
 app.add_middleware(
@@ -851,6 +875,111 @@ def get_or_create_firebase_user(identity: dict[str, str]) -> User:
         db.close()
 
 
+def _paddle_configuration() -> tuple[str, str, str, str, str]:
+    environment = os.getenv("PADDLE_ENVIRONMENT", "").strip().lower()
+    api_key = os.getenv("PADDLE_API_KEY", "").strip()
+    price_id = os.getenv("PADDLE_CREDIT_PRICE_ID", "").strip()
+    webhook_secret = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
+    if environment not in {"sandbox", "live"}:
+        raise PaddleConfigurationError(
+            "Set PADDLE_ENVIRONMENT to sandbox or live."
+        )
+    if not api_key or not price_id or not webhook_secret:
+        raise PaddleConfigurationError(
+            "Paddle API key, credit price ID, and webhook secret are required."
+        )
+    if environment == "sandbox" and not api_key.startswith("pdl_sdbx_apikey_"):
+        raise PaddleConfigurationError(
+            "Sandbox mode requires a Paddle sandbox API key."
+        )
+    if environment == "live" and not api_key.startswith("pdl_live_apikey_"):
+        raise PaddleConfigurationError(
+            "Live mode requires a Paddle live API key."
+        )
+    api_origin = (
+        "https://sandbox-api.paddle.com"
+        if environment == "sandbox"
+        else "https://api.paddle.com"
+    )
+    return environment, api_origin, api_key, price_id, webhook_secret
+
+
+def _verify_paddle_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    webhook_secret: str,
+    now: int | None = None,
+) -> bool:
+    if not signature_header:
+        return False
+    parts: dict[str, list[str]] = {}
+    for item in signature_header.split(";"):
+        key, separator, value = item.partition("=")
+        if separator:
+            parts.setdefault(key.strip(), []).append(value.strip())
+    timestamps = parts.get("ts", [])
+    signatures = parts.get("h1", [])
+    if len(timestamps) != 1 or not signatures:
+        return False
+    try:
+        timestamp = int(timestamps[0])
+    except ValueError:
+        return False
+    current_time = int(time.time()) if now is None else now
+    if abs(current_time - timestamp) > 300:
+        return False
+    signed_payload = str(timestamp).encode("ascii") + b":" + raw_body
+    expected = hmac.new(
+        webhook_secret.encode("utf-8"), signed_payload, hashlib.sha256
+    ).hexdigest()
+    return any(hmac.compare_digest(expected, signature) for signature in signatures)
+
+
+def _create_paddle_transaction(
+    api_origin: str,
+    api_key: str,
+    price_id: str,
+    user: User,
+    api_key_id: int,
+    amount_usd: int,
+) -> dict:
+    response = requests.post(
+        f"{api_origin}/transactions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "items": [{"price_id": price_id, "quantity": amount_usd}],
+            "collection_mode": "automatic",
+            "custom_data": {
+                "gateway_user_id": str(user.id),
+                "gateway_api_key_id": str(api_key_id),
+                "credit_amount_usd": str(amount_usd),
+            },
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        raise ValueError("Paddle returned an invalid transaction response.")
+    data = payload["data"]
+    checkout = data.get("checkout")
+    checkout_url = checkout.get("url") if isinstance(checkout, dict) else None
+    transaction_id = data.get("id")
+    if not isinstance(checkout_url, str) or not isinstance(transaction_id, str):
+        raise ValueError("Paddle did not return a checkout URL and transaction ID.")
+    parsed_url = urlsplit(checkout_url)
+    if (
+        parsed_url.scheme != "https"
+        or parsed_url.hostname
+        not in {"checkout.paddle.com", "sandbox-checkout.paddle.com"}
+    ):
+        raise ValueError("Paddle returned an unexpected checkout URL.")
+    return {"id": transaction_id, "checkout_url": checkout_url}
+
+
 @app.get("/me")
 async def check_identity(auth: dict = Depends(verify_api_key)):
     """A quick test route to verify client authorization."""
@@ -988,8 +1117,350 @@ async def revoke_account_api_key(
         )
         if api_key is None:
             raise HTTPException(status_code=404, detail="API key not found.")
+        wallet = (
+            db.query(GatewayWallet)
+            .filter(GatewayWallet.api_key_id == api_key.id)
+            .one_or_none()
+        )
+        pending_top_ups = (
+            db.query(GatewayPaddleTopUp)
+            .filter(
+                GatewayPaddleTopUp.api_key_id == api_key.id,
+                GatewayPaddleTopUp.status == "pending",
+            )
+            .count()
+        )
+        if (
+            (wallet is not None and (wallet.balance_nanos != 0 or wallet.reserved_nanos != 0))
+            or pending_top_ups
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This key has wallet funds, reserved usage, or a pending top-up. "
+                    "Resolve its balance before revoking it."
+                ),
+            )
         api_key.is_active = False
         db.commit()
+    finally:
+        db.close()
+
+
+@app.get("/account/billing")
+async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
+    user = get_or_create_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        keys = (
+            db.query(GatewayAPIKey)
+            .filter(GatewayAPIKey.user_id == user.id)
+            .order_by(GatewayAPIKey.created_at.desc(), GatewayAPIKey.id.desc())
+            .all()
+        )
+        key_labels = {key.id: key.label for key in keys}
+        top_ups = (
+            db.query(GatewayPaddleTopUp)
+            .filter(GatewayPaddleTopUp.user_id == user.id)
+            .order_by(GatewayPaddleTopUp.created_at.desc())
+            .limit(50)
+            .all()
+        )
+    finally:
+        db.close()
+
+    try:
+        environment, _, _, _, _ = _paddle_configuration()
+        checkout_enabled = True
+    except PaddleConfigurationError:
+        environment = None
+        checkout_enabled = False
+
+    return {
+        "currency": "USD",
+        "checkout_enabled": checkout_enabled,
+        "environment": environment,
+        "minimum_top_up_usd": 5,
+        "maximum_top_up_usd": 500,
+        "unit_price_model": "One USD credit per one USD purchased.",
+        "keys": [
+            {
+                "id": key.id,
+                "label": key.label,
+                "is_active": key.is_active,
+            }
+            for key in keys
+        ],
+        "top_ups": [
+            {
+                "id": top_up.id,
+                "key_id": top_up.api_key_id,
+                "key_label": key_labels.get(top_up.api_key_id),
+                "amount_usd": format(
+                    Decimal(top_up.amount_nanos) / NANOS_PER_USD, "f"
+                ),
+                "status": top_up.status,
+                "created_at": top_up.created_at.isoformat() + "Z",
+                "completed_at": (
+                    top_up.completed_at.isoformat() + "Z"
+                    if top_up.completed_at
+                    else None
+                ),
+            }
+            for top_up in top_ups
+        ],
+    }
+
+
+@app.post("/account/billing/checkout", status_code=201)
+async def create_account_billing_checkout(
+    payload: CreatePaddleCheckoutRequest,
+    identity: dict = Depends(verify_firebase_user),
+):
+    user = get_or_create_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        api_key = (
+            db.query(GatewayAPIKey)
+            .filter(
+                GatewayAPIKey.id == payload.api_key_id,
+                GatewayAPIKey.user_id == user.id,
+                GatewayAPIKey.is_active.is_(True),
+            )
+            .one_or_none()
+        )
+        if api_key is None:
+            raise HTTPException(
+                status_code=404,
+                detail="An active API key owned by this account is required.",
+            )
+        if (
+            db.query(GatewayWallet)
+            .filter(GatewayWallet.api_key_id == api_key.id)
+            .one_or_none()
+            is None
+        ):
+            db.add(
+                GatewayWallet(
+                    api_key_id=api_key.id,
+                    balance_nanos=0,
+                    reserved_nanos=0,
+                )
+            )
+            db.commit()
+    finally:
+        db.close()
+
+    try:
+        _, api_origin, paddle_api_key, price_id, _ = _paddle_configuration()
+    except PaddleConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        transaction = await run_in_threadpool(
+            _create_paddle_transaction,
+            api_origin,
+            paddle_api_key,
+            price_id,
+            user,
+            payload.api_key_id,
+            payload.amount_usd,
+        )
+    except requests.RequestException as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        logger.warning("Paddle checkout creation failed (HTTP %s).", status or "unavailable")
+        raise HTTPException(
+            status_code=502,
+            detail="Paddle could not create a checkout. No wallet funds were added.",
+        ) from exc
+    except ValueError as exc:
+        logger.error("Paddle returned an invalid checkout response.")
+        raise HTTPException(
+            status_code=502,
+            detail="Paddle returned an invalid checkout response.",
+        ) from exc
+
+    db = SessionLocal()
+    try:
+        db.add(
+            GatewayPaddleTopUp(
+                paddle_transaction_id=transaction["id"],
+                user_id=user.id,
+                api_key_id=payload.api_key_id,
+                amount_nanos=payload.amount_usd * NANOS_PER_USD,
+                status="pending",
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not persist the pending Paddle checkout.")
+        raise
+    finally:
+        db.close()
+
+    return {
+        "checkout_url": transaction["checkout_url"],
+        "transaction_id": transaction["id"],
+        "amount_usd": str(payload.amount_usd),
+        "status": "pending",
+    }
+
+
+@app.post("/webhooks/paddle")
+async def receive_paddle_webhook(request: Request):
+    try:
+        _, _, _, price_id, webhook_secret = _paddle_configuration()
+    except PaddleConfigurationError:
+        logger.error("Paddle webhook received while billing is not configured.")
+        raise HTTPException(status_code=503, detail="Paddle webhook is not configured.")
+
+    raw_body = await request.body()
+    if not _verify_paddle_signature(
+        raw_body, request.headers.get("Paddle-Signature"), webhook_secret
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Paddle signature.")
+    try:
+        event = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid Paddle event body.") from exc
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid Paddle event body.")
+    if event.get("event_type") != "transaction.completed":
+        return {"received": True, "credited": False}
+
+    data = event.get("data")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid Paddle transaction event.")
+    transaction_id = data.get("id")
+    custom_data = data.get("custom_data")
+    items = data.get("items")
+    if (
+        not isinstance(transaction_id, str)
+        or data.get("status") != "completed"
+        or data.get("currency_code") != "USD"
+        or not isinstance(custom_data, dict)
+        or not isinstance(items, list)
+        or len(items) != 1
+        or not isinstance(items[0], dict)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid completed Paddle transaction.")
+
+    item = items[0]
+    price = item.get("price")
+    item_price_id = item.get("price_id")
+    if item_price_id is None and isinstance(price, dict):
+        item_price_id = price.get("id")
+    try:
+        quantity = int(item.get("quantity"))
+        custom_amount = int(custom_data.get("credit_amount_usd"))
+        custom_user_id = int(custom_data.get("gateway_user_id"))
+        custom_key_id = int(custom_data.get("gateway_api_key_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid Paddle checkout metadata.")
+    if (
+        quantity < 5
+        or quantity > 500
+        or custom_amount != quantity
+        or item_price_id != price_id
+    ):
+        raise HTTPException(status_code=400, detail="Paddle transaction does not match a valid top-up.")
+
+    db = SessionLocal()
+    try:
+        top_up = (
+            db.query(GatewayPaddleTopUp)
+            .filter(GatewayPaddleTopUp.paddle_transaction_id == transaction_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if top_up is None:
+            logger.warning("Ignoring completed Paddle transaction without a local checkout.")
+            return {"received": True, "credited": False}
+        if top_up.status == "completed":
+            return {"received": True, "credited": True, "duplicate": True}
+        if (
+            top_up.user_id != custom_user_id
+            or top_up.api_key_id != custom_key_id
+            or top_up.amount_nanos != custom_amount * NANOS_PER_USD
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Paddle transaction metadata does not match its checkout.",
+            )
+        api_key = (
+            db.query(GatewayAPIKey)
+            .filter(
+                GatewayAPIKey.id == top_up.api_key_id,
+                GatewayAPIKey.user_id == top_up.user_id,
+            )
+            .one_or_none()
+        )
+        if api_key is None:
+            raise RuntimeError("Paddle top-up references a missing customer API key.")
+        wallet = (
+            db.query(GatewayWallet)
+            .filter(GatewayWallet.api_key_id == top_up.api_key_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if wallet is None:
+            wallet = GatewayWallet(
+                api_key_id=top_up.api_key_id,
+                balance_nanos=0,
+                reserved_nanos=0,
+            )
+            db.add(wallet)
+            db.flush()
+
+        wallet.balance_nanos += top_up.amount_nanos
+        db.add(
+            GatewayWalletTransaction(
+                api_key_id=top_up.api_key_id,
+                kind="paddle_top_up",
+                amount_nanos=top_up.amount_nanos,
+                balance_after_nanos=wallet.balance_nanos,
+            )
+        )
+        top_up.status = "completed"
+        top_up.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        logger.exception("Could not apply a verified Paddle top-up.")
+        raise
+    finally:
+        db.close()
+    return {"received": True, "credited": True, "duplicate": False}
+
+
+@app.post("/account/feedback", status_code=201)
+async def submit_account_feedback(
+    payload: CreateFeedbackRequest,
+    identity: dict = Depends(verify_firebase_user),
+):
+    message = payload.message.strip()
+    if len(message) < 10:
+        raise HTTPException(
+            status_code=400, detail="Feedback must contain at least 10 characters."
+        )
+    user = get_or_create_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        feedback = GatewayFeedback(
+            user_id=user.id,
+            category=payload.category,
+            message=message,
+        )
+        db.add(feedback)
+        db.commit()
+        db.refresh(feedback)
+        return {"id": feedback.id, "created_at": feedback.created_at.isoformat() + "Z"}
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 

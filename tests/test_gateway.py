@@ -4,6 +4,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import hashlib
+import hmac
+import json
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -23,6 +26,8 @@ from models import (
     GatewayWalletReservation,
     GatewayWalletTransaction,
     FirebaseAccount,
+    GatewayFeedback,
+    GatewayPaddleTopUp,
     GroqOptimizerMonthlyBudget,
     User,
     hash_api_key,
@@ -1606,6 +1611,226 @@ class AnalyticsEndpointTests(unittest.TestCase):
             "x-provider-api-key",
             response.headers["access-control-allow-headers"],
         )
+
+
+class AccountBillingEndpointTests(unittest.TestCase):
+    paddle_config = (
+        "sandbox",
+        "https://sandbox-api.paddle.com",
+        "pdl_sdbx_apikey_test",
+        "pri_test_credit",
+        "pdl_ntfset_test_secret",
+    )
+
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+        self.session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
+        self.user = User(email="billing-test@example.invalid")
+        self.firebase_uid = "firebase-billing-test"
+        self.gateway_key_id = None
+        with self.session_factory() as session:
+            session.add(self.user)
+            session.flush()
+            session.add(
+                FirebaseAccount(user_id=self.user.id, firebase_uid=self.firebase_uid)
+            )
+            gateway_key = GatewayAPIKey(
+                user_id=self.user.id,
+                hashed_key=hash_api_key("billing-test-key"),
+                label="Billing test key",
+                token_balance=0,
+                is_active=True,
+            )
+            session.add(gateway_key)
+            session.flush()
+            self.gateway_key_id = gateway_key.id
+            session.add(
+                GatewayWallet(
+                    api_key_id=gateway_key.id,
+                    balance_nanos=0,
+                    reserved_nanos=0,
+                )
+            )
+            session.commit()
+        self.session_patch = patch.object(main, "SessionLocal", self.session_factory)
+        self.session_patch.start()
+        main.app.dependency_overrides[main.verify_firebase_user] = lambda: {
+            "firebase_uid": self.firebase_uid,
+            "email": "billing-test@example.invalid",
+        }
+        self.client = TestClient(main.app)
+        self.addCleanup(main.app.dependency_overrides.clear)
+        self.addCleanup(self.session_patch.stop)
+        self.addCleanup(self.engine.dispose)
+
+    def _post_completed_webhook(self, event):
+        raw_body = json.dumps(event, separators=(",", ":")).encode()
+        timestamp = 1_800_000_000
+        digest = hmac.new(
+            self.paddle_config[4].encode(),
+            str(timestamp).encode() + b":" + raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        with (
+            patch.object(
+                main, "_paddle_configuration", return_value=self.paddle_config
+            ),
+            patch.object(main.time, "time", return_value=timestamp),
+        ):
+            return self.client.post(
+                "/webhooks/paddle",
+                content=raw_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Paddle-Signature": f"ts={timestamp};h1={digest}",
+                },
+            )
+
+    def _pending_top_up(self, amount_usd=5, transaction_id="txn_test_top_up"):
+        with self.session_factory() as session:
+            session.add(
+                GatewayPaddleTopUp(
+                    paddle_transaction_id=transaction_id,
+                    user_id=self.user.id,
+                    api_key_id=self.gateway_key_id,
+                    amount_nanos=amount_usd * main.NANOS_PER_USD,
+                    status="pending",
+                )
+            )
+            session.commit()
+        return transaction_id
+
+    def _completion_event(self, amount_usd=5, transaction_id="txn_test_top_up"):
+        return {
+            "event_id": "evt_test_top_up",
+            "event_type": "transaction.completed",
+            "data": {
+                "id": transaction_id,
+                "status": "completed",
+                "currency_code": "USD",
+                "custom_data": {
+                    "gateway_user_id": str(self.user.id),
+                    "gateway_api_key_id": str(self.gateway_key_id),
+                    "credit_amount_usd": str(amount_usd),
+                },
+                "items": [
+                    {
+                        "price_id": "pri_test_credit",
+                        "quantity": amount_usd,
+                    }
+                ],
+            },
+        }
+
+    def test_creates_owner_scoped_checkout_and_persists_pending_top_up(self):
+        with (
+            patch.object(
+                main, "_paddle_configuration", return_value=self.paddle_config
+            ),
+            patch.object(
+                main,
+                "_create_paddle_transaction",
+                return_value={
+                    "id": "txn_test_checkout",
+                    "checkout_url": "https://sandbox-checkout.paddle.com/test",
+                },
+            ) as create_transaction,
+        ):
+            response = self.client.post(
+                "/account/billing/checkout",
+                json={"api_key_id": self.gateway_key_id, "amount_usd": 25},
+            )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["amount_usd"], "25")
+        self.assertEqual(
+            response.json()["checkout_url"],
+            "https://sandbox-checkout.paddle.com/test",
+        )
+        create_transaction.assert_called_once()
+        self.assertEqual(create_transaction.call_args.args[-2:], (self.gateway_key_id, 25))
+        with self.session_factory() as session:
+            top_up = session.query(GatewayPaddleTopUp).one()
+            self.assertEqual(top_up.user_id, self.user.id)
+            self.assertEqual(top_up.amount_nanos, 25 * main.NANOS_PER_USD)
+            self.assertEqual(top_up.status, "pending")
+
+    def test_rejects_top_up_amount_outside_allowed_range(self):
+        with patch.object(
+            main, "_paddle_configuration", return_value=self.paddle_config
+        ):
+            response = self.client.post(
+                "/account/billing/checkout",
+                json={"api_key_id": self.gateway_key_id, "amount_usd": 4},
+            )
+        self.assertEqual(response.status_code, 422)
+
+    def test_verified_completion_credits_once_and_records_wallet_ledger(self):
+        self._pending_top_up()
+
+        response = self._post_completed_webhook(self._completion_event())
+        duplicate = self._post_completed_webhook(self._completion_event())
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["credited"])
+        self.assertFalse(response.json()["duplicate"])
+        self.assertTrue(duplicate.json()["duplicate"])
+        with self.session_factory() as session:
+            wallet = session.query(GatewayWallet).one()
+            transaction = session.query(GatewayWalletTransaction).one()
+            top_up = session.query(GatewayPaddleTopUp).one()
+            self.assertEqual(wallet.balance_nanos, 5 * main.NANOS_PER_USD)
+            self.assertEqual(transaction.kind, "paddle_top_up")
+            self.assertEqual(transaction.amount_nanos, 5 * main.NANOS_PER_USD)
+            self.assertEqual(top_up.status, "completed")
+
+    def test_rejects_invalid_paddle_signature_without_crediting_wallet(self):
+        self._pending_top_up()
+        raw_body = json.dumps(self._completion_event()).encode()
+        with patch.object(
+            main, "_paddle_configuration", return_value=self.paddle_config
+        ):
+            response = self.client.post(
+                "/webhooks/paddle",
+                content=raw_body,
+                headers={"Paddle-Signature": "ts=1800000000;h1=invalid"},
+            )
+        self.assertEqual(response.status_code, 401)
+        with self.session_factory() as session:
+            self.assertEqual(session.query(GatewayWalletTransaction).count(), 0)
+
+    def test_rejects_checkout_metadata_mismatch_without_crediting_wallet(self):
+        self._pending_top_up()
+        event = self._completion_event()
+        event["data"]["items"][0]["quantity"] = 50
+
+        response = self._post_completed_webhook(event)
+
+        self.assertEqual(response.status_code, 400)
+        with self.session_factory() as session:
+            self.assertEqual(session.query(GatewayWallet).one().balance_nanos, 0)
+            self.assertEqual(session.query(GatewayWalletTransaction).count(), 0)
+
+    def test_customer_can_submit_bounded_feedback(self):
+        response = self.client.post(
+            "/account/feedback",
+            json={
+                "category": "idea",
+                "message": "Please add a model usage export.",
+            },
+        )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        with self.session_factory() as session:
+            feedback = session.query(GatewayFeedback).one()
+            self.assertEqual(feedback.user_id, self.user.id)
+            self.assertEqual(feedback.category, "idea")
+            self.assertEqual(feedback.message, "Please add a model usage export.")
 
 
 if __name__ == "__main__":

@@ -235,6 +235,37 @@ class GatewayWalletTransaction(Base):
     balance_after_nanos = Column(BigInteger, nullable=False)
 
 
+class GatewayPaddleTopUp(Base):
+    __tablename__ = "gateway_paddle_top_ups"
+
+    id = Column(Integer, primary_key=True)
+    paddle_transaction_id = Column(String, unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    api_key_id = Column(Integer, ForeignKey("gateway_api_keys.id"), nullable=False)
+    amount_nanos = Column(BigInteger, nullable=False)
+    status = Column(String, nullable=False, default="pending")
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+    completed_at = Column(DateTime, nullable=True)
+
+
+class GatewayFeedback(Base):
+    __tablename__ = "gateway_feedback"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    category = Column(String, nullable=False)
+    message = Column(String(4000), nullable=False)
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
 class GatewayRateLimitBucket(Base):
     __tablename__ = "gateway_rate_limit_buckets"
     __table_args__ = (

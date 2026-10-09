@@ -31,6 +31,14 @@ services:
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
+      - key: PADDLE_ENVIRONMENT
+        value: sandbox
+      - key: PADDLE_API_KEY
+        sync: false
+      - key: PADDLE_CREDIT_PRICE_ID
+        sync: false
+      - key: PADDLE_WEBHOOK_SECRET
+        sync: false
       - key: ANTHROPIC_MODEL_LOW
         sync: false
       - key: ANTHROPIC_MODEL_MEDIUM
