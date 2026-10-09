@@ -10,6 +10,7 @@ import json
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import requests
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
@@ -1769,6 +1770,39 @@ class AccountBillingEndpointTests(unittest.TestCase):
                 json={"api_key_id": self.gateway_key_id, "amount_usd": 4},
             )
         self.assertEqual(response.status_code, 422)
+
+    def test_paddle_checkout_error_logs_provider_reason_without_returning_it(self):
+        paddle_response = requests.Response()
+        paddle_response.status_code = 400
+        paddle_response._content = json.dumps(
+            {
+                "error": {
+                    "code": "price_not_found",
+                    "detail": "The price is not available in this environment.",
+                }
+            }
+        ).encode()
+        paddle_error = requests.HTTPError(response=paddle_response)
+
+        with (
+            patch.object(
+                main, "_paddle_configuration", return_value=self.paddle_config
+            ),
+            patch.object(
+                main,
+                "_create_paddle_transaction",
+                side_effect=paddle_error,
+            ),
+            self.assertLogs("main", level="WARNING") as captured,
+        ):
+            response = self.client.post(
+                "/account/billing/checkout",
+                json={"api_key_id": self.gateway_key_id, "amount_usd": 5},
+            )
+
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn("price_not_found", response.text)
+        self.assertIn("price_not_found", "\n".join(captured.output))
 
     def test_verified_completion_credits_once_and_records_wallet_ledger(self):
         self._pending_top_up()

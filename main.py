@@ -980,6 +980,46 @@ def _create_paddle_transaction(
     return {"id": transaction_id, "checkout_url": checkout_url}
 
 
+def _paddle_error_summary(response: requests.Response | None) -> str:
+    if response is None:
+        return "no response body"
+    try:
+        payload = response.json()
+    except ValueError:
+        return "non-JSON response"
+    if not isinstance(payload, dict):
+        return "unrecognized error response"
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return "unrecognized error response"
+
+    parts = []
+    for name in ("code", "type", "detail"):
+        value = error.get(name)
+        if isinstance(value, str) and value.strip():
+            parts.append(f"{name}={value.strip()[:240]}")
+    details = error.get("errors")
+    if isinstance(details, list):
+        for item in details[:3]:
+            if not isinstance(item, dict):
+                continue
+            field = item.get("field")
+            code = item.get("code")
+            message = item.get("message")
+            parts.append(
+                " ".join(
+                    f"{name}={value.strip()[:160]}"
+                    for name, value in (
+                        ("field", field),
+                        ("code", code),
+                        ("message", message),
+                    )
+                    if isinstance(value, str) and value.strip()
+                )
+            )
+    return "; ".join(parts) or "Paddle returned an unspecified API error"
+
+
 @app.get("/me")
 async def check_identity(auth: dict = Depends(verify_api_key)):
     """A quick test route to verify client authorization."""
@@ -1267,7 +1307,11 @@ async def create_account_billing_checkout(
         )
     except requests.RequestException as exc:
         status = exc.response.status_code if exc.response is not None else None
-        logger.warning("Paddle checkout creation failed (HTTP %s).", status or "unavailable")
+        logger.warning(
+            "Paddle checkout creation failed (HTTP %s): %s",
+            status or "unavailable",
+            _paddle_error_summary(exc.response),
+        )
         raise HTTPException(
             status_code=502,
             detail="Paddle could not create a checkout. No wallet funds were added.",
