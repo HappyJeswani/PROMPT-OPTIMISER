@@ -16,6 +16,33 @@ from dotenv import load_dotenv
 load_dotenv()
 logger = logging.getLogger(__name__)
 
+_groq_api_key_index = -1
+_groq_api_key_lock = Lock()
+
+
+def get_groq_api_keys() -> list[str]:
+    """Return configured Groq keys in pool order, retaining the legacy key."""
+    configured_keys = re.split(r"[,\r\n]+", os.getenv("GROQ_API_KEYS", "") or "")
+    legacy_key = os.getenv("GROQ_API_KEY", "") or ""
+    return list(
+        dict.fromkeys(
+            key.strip()
+            for key in (*configured_keys, legacy_key)
+            if key.strip() and "YourReal" not in key
+        )
+    )
+
+
+def get_groq_api_key() -> str | None:
+    """Select the next configured Groq key using a process-local round robin."""
+    global _groq_api_key_index
+    keys = get_groq_api_keys()
+    if not keys:
+        return None
+    with _groq_api_key_lock:
+        _groq_api_key_index = (_groq_api_key_index + 1) % len(keys)
+        return keys[_groq_api_key_index]
+
 
 # ================================================================
 # AUTO-DETECTION UTILITY: PROVIDER PATTERN MATCHING
@@ -222,10 +249,11 @@ def _fallback_complexity(text: str) -> str:
     return "high"
 
 
-def _classify_refined_prompt(
-    text: str, groq_key: str
-) -> tuple[str, int | None, int | None]:
+def _classify_refined_prompt(text: str) -> tuple[str, int | None, int | None]:
     """Classify complexity in a second request, after refinement is complete."""
+    groq_key = get_groq_api_key()
+    if groq_key is None:
+        raise ValueError("No Groq API key is configured")
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={
@@ -263,7 +291,7 @@ def _classify_refined_prompt(
 
 def analyze_prompt(text: str) -> dict:
     """Refine first, then classify the refined prompt using the Groq optimizer."""
-    groq_key = os.getenv("GROQ_API_KEY")
+    groq_key = get_groq_api_key()
     fallback = {
         "intent": "answer",
         "question": "",
@@ -313,7 +341,7 @@ def analyze_prompt(text: str) -> dict:
             raise ValueError("Analyzer returned an oversized prompt")
         refined = refined.strip()
         complexity, complexity_input_tokens, complexity_output_tokens = (
-            _classify_refined_prompt(refined, groq_key)
+            _classify_refined_prompt(refined)
         )
         usage = response_data.get("usage", {})
         analysis_input_tokens = usage.get("prompt_tokens")
@@ -519,17 +547,20 @@ def route_model(
     raise ValueError("No configured Groq model is available to this API key")
 
 
-_available_models_cache: tuple[float, frozenset[str]] | None = None
+_available_models_cache: dict[
+    str, tuple[float, frozenset[str]]
+] = {}
 _available_models_lock = Lock()
 
 
 def get_available_groq_models(api_key: str, cache_seconds: int = 300) -> set[str]:
-    """Return model IDs available to this Groq key; refresh the cache every five minutes."""
-    global _available_models_cache
+    """Return models available to this key, caching separately for each credential."""
+    cache_key = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
     now = time.monotonic()
     with _available_models_lock:
-        if _available_models_cache and now - _available_models_cache[0] < cache_seconds:
-            return set(_available_models_cache[1])
+        cached = _available_models_cache.get(cache_key)
+        if cached and now - cached[0] < cache_seconds:
+            return set(cached[1])
 
     response = requests.get(
         "https://api.groq.com/openai/v1/models",
@@ -546,7 +577,10 @@ def get_available_groq_models(api_key: str, cache_seconds: int = 300) -> set[str
         raise ValueError("Groq returned an empty model list")
 
     with _available_models_lock:
-        _available_models_cache = (time.monotonic(), frozenset(model_ids))
+        _available_models_cache[cache_key] = (
+            time.monotonic(),
+            frozenset(model_ids),
+        )
     return model_ids
 
 

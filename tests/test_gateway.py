@@ -177,10 +177,10 @@ class GatewayIntegrationTests(unittest.TestCase):
         "get_available_groq_models",
         return_value={"openai/gpt-oss-20b", "openai/gpt-oss-120b"},
     )
-    @patch.object(main, "UPSTREAM_KEYS", {"groq": "test-provider-key"})
+    @patch.object(main, "get_groq_api_key", return_value="test-provider-key")
     @patch.object(main.httpx, "AsyncClient", FakeAsyncClient)
     def test_post_runs_pipeline_and_sends_sanitized_prompt_upstream(
-        self, _available_models, _analysis
+        self, _groq_api_key, _available_models, _analysis
     ):
         secret = "gsk_" + "Z" * 32
         response = self.client.post(
@@ -245,10 +245,10 @@ class GatewayIntegrationTests(unittest.TestCase):
         "get_available_groq_models",
         return_value={"openai/gpt-oss-20b"},
     )
-    @patch.object(main, "UPSTREAM_KEYS", {"groq": "test-provider-key"})
+    @patch.object(main, "get_groq_api_key", return_value="test-provider-key")
     @patch.object(main.httpx, "AsyncClient", FakeAsyncClient)
     def test_insufficient_wallet_blocks_final_provider_call(
-        self, _available_models, _analysis
+        self, _groq_api_key, _available_models, _analysis
     ):
         self.wallet_reserve_mock.return_value = None
         response = self.client.post(
@@ -271,10 +271,10 @@ class GatewayIntegrationTests(unittest.TestCase):
             "analyzed": True,
         },
     )
-    @patch.object(main, "UPSTREAM_KEYS", {"groq": "test-provider-key"})
+    @patch.object(main, "get_groq_api_key", return_value="test-provider-key")
     @patch.object(main.httpx, "AsyncClient", FakeAsyncClient)
     def test_ambiguity_guardrail_stops_before_upstream_call(
-        self, _analysis
+        self, _groq_api_key, _analysis
     ):
         response = self.client.post(
             "/v1/messages",

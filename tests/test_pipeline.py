@@ -246,7 +246,7 @@ class ModelRoutingTests(unittest.TestCase):
 
     @patch("pipeline.requests.get")
     def test_fetches_and_caches_models_visible_to_groq_key(self, get):
-        pipeline._available_models_cache = None
+        pipeline._available_models_cache.clear()
         get.return_value = Mock(
             json=Mock(return_value={"data": [{"id": "openai/gpt-oss-20b"}]})
         )
@@ -255,7 +255,51 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertEqual(first, {"openai/gpt-oss-20b"})
         self.assertEqual(second, first)
         get.assert_called_once()
-        pipeline._available_models_cache = None
+        pipeline._available_models_cache.clear()
+
+    def test_groq_key_pool_rotates_and_deduplicates_legacy_key(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "GROQ_API_KEYS": "pool-key-a, pool-key-b\npool-key-a",
+                    "GROQ_API_KEY": "pool-key-b",
+                },
+                clear=True,
+            ),
+            patch.object(pipeline, "_groq_api_key_index", -1),
+        ):
+            self.assertEqual(
+                pipeline.get_groq_api_keys(), ["pool-key-a", "pool-key-b"]
+            )
+            self.assertEqual(
+                [pipeline.get_groq_api_key() for _ in range(4)],
+                ["pool-key-a", "pool-key-b", "pool-key-a", "pool-key-b"],
+            )
+
+    @patch("pipeline.requests.get")
+    def test_groq_model_cache_is_isolated_per_key(self, get):
+        pipeline._available_models_cache.clear()
+        get.side_effect = [
+            Mock(
+                json=Mock(return_value={"data": [{"id": "model-for-key-a"}]}),
+                raise_for_status=Mock(),
+            ),
+            Mock(
+                json=Mock(return_value={"data": [{"id": "model-for-key-b"}]}),
+                raise_for_status=Mock(),
+            ),
+        ]
+
+        models_a = pipeline.get_available_groq_models("key-a")
+        models_b = pipeline.get_available_groq_models("key-b")
+        cached_models_a = pipeline.get_available_groq_models("key-a")
+
+        self.assertEqual(models_a, {"model-for-key-a"})
+        self.assertEqual(models_b, {"model-for-key-b"})
+        self.assertEqual(cached_models_a, models_a)
+        self.assertEqual(get.call_count, 2)
+        pipeline._available_models_cache.clear()
 
 
 class AnthropicModelRoutingTests(unittest.TestCase):

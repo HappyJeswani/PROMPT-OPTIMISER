@@ -125,9 +125,16 @@ the separate USD wallet.
 Prompt processing currently sends the user's prompt to the configured Groq
 optimizer. Refinement/intent analysis and the subsequent complexity
 classification are separate Groq API calls; the second call receives the
-already-refined prompt so model-tier selection follows refinement. Disclose
-third-party processing and review applicable provider terms before sending
-client data or selling access.
+already-refined prompt so model-tier selection follows refinement. Configure
+multiple server-side keys in Render's `GROQ_API_KEYS` secret as a
+comma- or newline-separated list. Calls are distributed round-robin within
+each backend process; the legacy `GROQ_API_KEY` is still supported and is
+included unless it duplicates a key in the pool. Model catalogs are cached
+separately per key. This distributes traffic but does not increase any key's
+provider quota, retry requests rejected by Groq, or guarantee capacity across
+workers. Monitor provider limits and configure every key in the pool with
+the same required model access. Disclose third-party processing and review
+applicable provider terms before sending client data or selling access.
 
 The optimizer has a global monthly USD budget shared across gateway keys and
 workers. Before sending either optimizer call, the gateway reserves the

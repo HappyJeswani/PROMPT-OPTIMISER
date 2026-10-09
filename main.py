@@ -42,6 +42,7 @@ from pipeline import (
     analyze_prompt,
     discover_provider_models,
     get_available_groq_models,
+    get_groq_api_key,
     is_social_only,
     message_text,
     OPENAI_COMPATIBLE_CHAT_ENDPOINTS,
@@ -1859,7 +1860,7 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
     if not provider_api_key:
         provider_api_key = None
 
-    server_upstream_key = provider_api_key or UPSTREAM_KEYS.get("groq")
+    server_upstream_key = provider_api_key or get_groq_api_key()
     if not provider_api_key and (
         not server_upstream_key or "YourReal" in server_upstream_key
     ):
@@ -1923,9 +1924,10 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
     # ---------------------------------------------------------
     # UPSTREAM PROVIDER SELECTION
     # ---------------------------------------------------------
-    server_upstream_key = (
-        provider_api_key if provider == "anthropic" else UPSTREAM_KEYS.get(provider)
-    )
+    if provider == "anthropic":
+        server_upstream_key = provider_api_key
+    elif provider != "groq":
+        server_upstream_key = UPSTREAM_KEYS.get(provider)
     if not server_upstream_key or "YourReal" in server_upstream_key:
         record_usage(
             auth["client_id"],
