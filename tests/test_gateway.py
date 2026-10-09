@@ -1761,6 +1761,36 @@ class AccountBillingEndpointTests(unittest.TestCase):
             self.assertEqual(top_up.amount_nanos, 25 * main.NANOS_PER_USD)
             self.assertEqual(top_up.status, "pending")
 
+    def test_paddle_checkout_accepts_https_default_payment_link_domain(self):
+        paddle_response = requests.Response()
+        paddle_response.status_code = 201
+        paddle_response._content = json.dumps(
+            {
+                "data": {
+                    "id": "txn_test_checkout",
+                    "checkout": {
+                        "url": "https://relay.example/pay?_ptxn=txn_test_checkout"
+                    },
+                }
+            }
+        ).encode()
+
+        with patch("main.requests.post", return_value=paddle_response):
+            result = main._create_paddle_transaction(
+                self.paddle_config[1],
+                self.paddle_config[2],
+                self.paddle_config[3],
+                self.user,
+                self.gateway_key_id,
+                5,
+            )
+
+        self.assertEqual(result["id"], "txn_test_checkout")
+        self.assertEqual(
+            result["checkout_url"],
+            "https://relay.example/pay?_ptxn=txn_test_checkout",
+        )
+
     def test_rejects_top_up_amount_outside_allowed_range(self):
         with patch.object(
             main, "_paddle_configuration", return_value=self.paddle_config

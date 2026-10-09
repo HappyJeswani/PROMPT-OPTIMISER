@@ -973,8 +973,9 @@ def _create_paddle_transaction(
     parsed_url = urlsplit(checkout_url)
     if (
         parsed_url.scheme != "https"
-        or parsed_url.hostname
-        not in {"checkout.paddle.com", "sandbox-checkout.paddle.com"}
+        or not parsed_url.hostname
+        or parsed_url.username is not None
+        or parsed_url.password is not None
     ):
         raise ValueError("Paddle returned an unexpected checkout URL.")
     return {"id": transaction_id, "checkout_url": checkout_url}
