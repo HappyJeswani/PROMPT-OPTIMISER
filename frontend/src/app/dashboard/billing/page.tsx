@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
 import { API_BASE, useAccountSession } from "../../../lib/account-session";
 
 type BillingData = {
@@ -15,6 +16,7 @@ type BillingData = {
 type WalletData = { balance_usd: string; reserved_usd: string; available_usd: string };
 
 export default function BillingPage() {
+  const searchParams = useSearchParams();
   const { user } = useAccountSession();
   const [billing, setBilling] = useState<BillingData | null>(null);
   const [wallet, setWallet] = useState<WalletData | null>(null);
@@ -48,7 +50,14 @@ export default function BillingPage() {
     }
   }, [user]);
 
-  useEffect(() => { void Promise.resolve().then(load); }, [load]);
+  useEffect(() => { void Promise.resolve().then(load);   }, [load]);
+  const paymentStatus = searchParams.get("payment");
+  const paymentNotice =
+    paymentStatus === "complete"
+      ? "Payment submitted. Wallet credit appears after Paddle confirms it; refresh shortly if needed."
+      : paymentStatus === "closed"
+        ? "Checkout closed. Check your balance or try checkout again if you did not complete payment."
+        : "";
 
   async function checkout(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -81,7 +90,7 @@ export default function BillingPage() {
 
   return <section className="page-section">
     <div className="page-heading"><div className="eyebrow">WALLET & PAYMENTS</div><h1>Billing</h1><p>Review wallet funds and top-up history for your gateway keys.</p></div>
-    {error && <div className="error-banner" role="alert">{error}</div>}{notice && <p className="account-success" role="status">{notice}</p>}
+    {error && <div className="error-banner" role="alert">{error}</div>}{(notice || paymentNotice) && <p className="account-success" role="status">{notice || paymentNotice}</p>}
     <div className="billing-balance-grid"><div className="balance-card"><span>Wallet balance</span><strong>${wallet?.balance_usd ?? "0.00"}</strong></div><div className="balance-card"><span>Available</span><strong>${wallet?.available_usd ?? "0.00"}</strong></div><div className="balance-card"><span>Reserved</span><strong>${wallet?.reserved_usd ?? "0.00"}</strong></div></div>
     <section className="account-panel"><div className="account-panel-heading"><div><div className="eyebrow">ADD WALLET CREDIT</div><h2>Top up your account</h2></div>{billing?.environment && <span className="environment-badge">{billing.environment}</span>}</div>
       {loading ? <p className="account-muted">Loading billing…</p> : billing?.checkout_enabled ? billing.keys.some((key) => key.is_active) ? <><form className="billing-form" onSubmit={(event) => void checkout(event)}><label>Credit this API key<select required value={keyId} onChange={(event) => setKeyId(event.target.value)}>{billing.keys.filter((key) => key.is_active).map((key) => <option key={key.id} value={key.id}>{key.label || `API key #${key.id}`}</option>)}</select></label><label>Amount (USD)<input type="number" min={billing.minimum_top_up_usd} max={billing.maximum_top_up_usd} step="1" required value={amount} onChange={(event) => setAmount(event.target.value)} /></label><button className="primary-button" type="submit" disabled={busy}>{busy ? "Opening checkout…" : "Continue to checkout"} <span>→</span></button></form><p className="account-muted">{billing.unit_price_model} Sandbox checkout is enabled; verified payment webhook credits the wallet.</p></> : <p className="account-muted">Create an active API key before starting a top-up.</p> : <p className="account-muted">Checkout is not configured yet. Wallet balances and top-up history remain available.</p>}

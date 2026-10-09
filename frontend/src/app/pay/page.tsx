@@ -3,7 +3,7 @@
 import Script from "next/script";
 import Link from "next/link";
 import { Suspense, useCallback, useRef, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 
 declare global {
   interface Window {
@@ -11,12 +11,16 @@ declare global {
       Environment: {
         set: (environment: "sandbox") => void;
       };
-      Initialize: (options: { token: string }) => void;
+      Initialize: (options: {
+        token: string;
+        eventCallback: (event: { name: string }) => void;
+      }) => void;
     };
   }
 }
 
 function PaddlePaymentLink() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const initialized = useRef(false);
   const [error, setError] = useState("");
@@ -41,12 +45,21 @@ function PaddlePaymentLink() {
 
     try {
       if (environment === "sandbox") window.Paddle.Environment.set("sandbox");
-      window.Paddle.Initialize({ token: clientToken });
+      window.Paddle.Initialize({
+        token: clientToken,
+        eventCallback: (event) => {
+          if (event.name === "checkout.completed") {
+            router.replace("/dashboard/billing?payment=complete");
+          } else if (event.name === "checkout.closed") {
+            router.replace("/dashboard/billing?payment=closed");
+          }
+        },
+      });
       initialized.current = true;
     } catch {
       setError("Paddle Checkout could not be initialized. Please try again from Billing.");
     }
-  }, [clientToken, environment, transactionId]);
+  }, [clientToken, environment, router, transactionId]);
 
   return (
     <main className="login-page">
