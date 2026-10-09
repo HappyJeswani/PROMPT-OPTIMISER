@@ -22,6 +22,7 @@ from models import (
     GatewayWallet,
     GatewayWalletReservation,
     GatewayWalletTransaction,
+    FirebaseAccount,
     GroqOptimizerMonthlyBudget,
     User,
     hash_api_key,
@@ -1299,6 +1300,288 @@ class AnalyticsEndpointTests(unittest.TestCase):
         self.assertEqual(response.json()["balance_usd"], "0")
         self.assertEqual(response.json()["available_usd"], "0")
         self.assertFalse(response.json()["top_ups_enabled"])
+
+    def test_account_endpoint_requires_verified_firebase_identity(self):
+        missing_token = self.client.get("/account")
+        self.assertEqual(missing_token.status_code, 401)
+
+        with patch.object(
+            main,
+            "verify_firebase_id_token",
+            return_value={
+                "uid": "unverified-user",
+                "email": "unverified@example.invalid",
+                "email_verified": False,
+            },
+        ):
+            unverified = self.client.get(
+                "/account", headers={"Authorization": "Bearer firebase-test-token"}
+            )
+
+        self.assertEqual(unverified.status_code, 403)
+        self.assertIn("Verify your email", unverified.json()["detail"])
+
+    def test_verified_firebase_account_lists_only_safe_key_metadata(self):
+        with patch.object(
+            main,
+            "verify_firebase_id_token",
+            return_value={
+                "uid": "verified-user",
+                "email": "analytics-test@example.invalid",
+                "email_verified": True,
+            },
+        ):
+            response = self.client.get(
+                "/account", headers={"Authorization": "Bearer firebase-test-token"}
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["email"], "analytics-test@example.invalid")
+        self.assertEqual(payload["api_keys"][0]["id"], self.api_key_id)
+        self.assertNotIn("hashed_key", payload["api_keys"][0])
+        self.assertNotIn("api_key", payload["api_keys"][0])
+        session = self.session_factory()
+        self.assertEqual(session.query(FirebaseAccount).one().firebase_uid, "verified-user")
+        session.close()
+
+    def test_account_can_create_one_time_key_and_zero_balance_wallet(self):
+        with patch.object(
+            main,
+            "verify_firebase_id_token",
+            return_value={
+                "uid": "new-account-user",
+                "email": "new-account@example.invalid",
+                "email_verified": True,
+            },
+        ):
+            response = self.client.post(
+                "/account/keys",
+                headers={"Authorization": "Bearer firebase-test-token"},
+                json={"label": "Germany demo"},
+            )
+            account_response = self.client.get(
+                "/account", headers={"Authorization": "Bearer firebase-test-token"}
+            )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        payload = response.json()
+        self.assertTrue(payload["api_key"].startswith("gw_"))
+        self.assertEqual(payload["warning"], "Copy this key now. It cannot be shown again.")
+        self.assertEqual(payload["wallet_balance_usd"], "0")
+        self.assertEqual(account_response.status_code, 200)
+        self.assertNotIn("api_key", account_response.json()["api_keys"][0])
+
+        session = self.session_factory()
+        key = session.query(GatewayAPIKey).filter(
+            GatewayAPIKey.label == "Germany demo"
+        ).one()
+        wallet = session.query(GatewayWallet).filter(
+            GatewayWallet.api_key_id == key.id
+        ).one()
+        self.assertEqual(key.token_balance, 0)
+        self.assertEqual(key.hashed_key, hash_api_key(payload["api_key"]))
+        self.assertNotEqual(key.hashed_key, payload["api_key"])
+        self.assertEqual(wallet.balance_nanos, 0)
+        self.assertEqual(wallet.reserved_nanos, 0)
+        session.close()
+
+    def test_account_api_key_limit_fails_closed(self):
+        session = self.session_factory()
+        user = User(email="key-limit@example.invalid")
+        session.add(user)
+        session.flush()
+        session.add_all(
+            [
+                GatewayAPIKey(
+                    user_id=user.id,
+                    hashed_key=hash_api_key(f"existing-key-{index}"),
+                    token_balance=0,
+                    is_active=True,
+                    label=f"Existing {index}",
+                )
+                for index in range(10)
+            ]
+        )
+        session.commit()
+        session.close()
+
+        with patch.object(
+            main,
+            "verify_firebase_id_token",
+            return_value={
+                "uid": "key-limit-user",
+                "email": "key-limit@example.invalid",
+                "email_verified": True,
+            },
+        ):
+            response = self.client.post(
+                "/account/keys",
+                headers={"Authorization": "Bearer firebase-test-token"},
+                json={"label": "Too many"},
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("at most 10 active", response.json()["detail"])
+
+    def test_account_can_revoke_only_its_own_api_key(self):
+        session = self.session_factory()
+        user = User(email="other-account@example.invalid")
+        session.add(user)
+        session.flush()
+        other_key = GatewayAPIKey(
+            user_id=user.id,
+            hashed_key=hash_api_key("other-account-key"),
+            token_balance=0,
+            is_active=True,
+            label="Other user's key",
+        )
+        session.add(other_key)
+        session.commit()
+        other_key_id = other_key.id
+        session.close()
+
+        with patch.object(
+            main,
+            "verify_firebase_id_token",
+            return_value={
+                "uid": "verified-owner",
+                "email": "analytics-test@example.invalid",
+                "email_verified": True,
+            },
+        ):
+            forbidden = self.client.delete(
+                f"/account/keys/{other_key_id}",
+                headers={"Authorization": "Bearer firebase-test-token"},
+            )
+            revoked = self.client.delete(
+                f"/account/keys/{self.api_key_id}",
+                headers={"Authorization": "Bearer firebase-test-token"},
+            )
+
+        self.assertEqual(forbidden.status_code, 404)
+        self.assertEqual(revoked.status_code, 204)
+        session = self.session_factory()
+        self.assertTrue(
+            session.query(GatewayAPIKey)
+            .filter(GatewayAPIKey.id == other_key_id)
+            .one()
+            .is_active
+        )
+        self.assertFalse(
+            session.query(GatewayAPIKey)
+            .filter(GatewayAPIKey.id == self.api_key_id)
+            .one()
+            .is_active
+        )
+        session.close()
+
+    def test_account_analytics_and_wallet_aggregate_only_owned_api_keys(self):
+        session = self.session_factory()
+        owned_user = (
+            session.query(User)
+            .join(GatewayAPIKey)
+            .filter(GatewayAPIKey.id == self.api_key_id)
+            .one()
+        )
+        second_owned_key = GatewayAPIKey(
+            user_id=owned_user.id,
+            hashed_key=hash_api_key("second-owned-key"),
+            token_balance=0,
+            is_active=True,
+            label="Second key",
+        )
+        other_user = User(email="analytics-other@example.invalid")
+        session.add_all([second_owned_key, other_user])
+        session.flush()
+        other_key = GatewayAPIKey(
+            user_id=other_user.id,
+            hashed_key=hash_api_key("analytics-other-key"),
+            token_balance=0,
+            is_active=True,
+            label="Other key",
+        )
+        session.add(other_key)
+        session.flush()
+        today = datetime.now(timezone.utc).replace(tzinfo=None)
+        session.add_all(
+            [
+                GatewayUsageEvent(
+                    api_key_id=second_owned_key.id,
+                    created_at=today,
+                    outcome="completed",
+                    model="provider/owned",
+                    complexity="low",
+                    input_tokens=10,
+                    output_tokens=5,
+                    status_code=200,
+                ),
+                GatewayUsageEvent(
+                    api_key_id=other_key.id,
+                    created_at=today,
+                    outcome="completed",
+                    model="provider/other",
+                    complexity="low",
+                    input_tokens=900,
+                    output_tokens=900,
+                    status_code=200,
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                GatewayWallet(
+                    api_key_id=self.api_key_id,
+                    balance_nanos=4_000_000,
+                    reserved_nanos=1_000_000,
+                ),
+                GatewayWallet(
+                    api_key_id=second_owned_key.id,
+                    balance_nanos=2_000_000,
+                    reserved_nanos=500_000,
+                ),
+                GatewayWallet(
+                    api_key_id=other_key.id,
+                    balance_nanos=100_000_000,
+                    reserved_nanos=0,
+                ),
+            ]
+        )
+        session.commit()
+        session.close()
+
+        with patch.object(
+            main,
+            "verify_firebase_id_token",
+            return_value={
+                "uid": "analytics-owner",
+                "email": "analytics-test@example.invalid",
+                "email_verified": True,
+            },
+        ):
+            analytics = self.client.get(
+                "/account/analytics?days=7",
+                headers={"Authorization": "Bearer firebase-test-token"},
+            )
+            wallet = self.client.get(
+                "/account/wallet",
+                headers={"Authorization": "Bearer firebase-test-token"},
+            )
+
+        self.assertEqual(analytics.status_code, 200, analytics.text)
+        self.assertEqual(analytics.json()["summary"]["requests"], 4)
+        self.assertEqual(analytics.json()["summary"]["input_tokens"], 122)
+        self.assertEqual(
+            analytics.json()["models"],
+            [
+                {"model": "openai/gpt-oss-20b", "requests": 2},
+                {"model": "provider/owned", "requests": 1},
+            ],
+        )
+        self.assertEqual(wallet.status_code, 200, wallet.text)
+        self.assertEqual(wallet.json()["balance_usd"], "0.006")
+        self.assertEqual(wallet.json()["reserved_usd"], "0.0015")
+        self.assertEqual(wallet.json()["available_usd"], "0.0045")
 
     def test_frontend_origin_can_call_analytics_from_browser(self):
         response = self.client.options(

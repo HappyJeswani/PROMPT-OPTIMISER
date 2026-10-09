@@ -4,6 +4,7 @@ import math
 import httpx
 import requests
 import json
+import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from uuid import uuid4
@@ -12,18 +13,28 @@ from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import IntegrityError
 
 from database import Base, SessionLocal, engine
 from models import (
     GatewayAPIKey,
     GatewayChargeEstimate,
+    FirebaseAccount,
     GatewayRateLimitBucket,
     GatewayUsageEvent,
     GatewayWallet,
     GatewayWalletReservation,
     GatewayWalletTransaction,
     GroqOptimizerMonthlyBudget,
+    User,
     hash_api_key,
+)
+from firebase_identity import (
+    FirebaseConfigurationError,
+    FirebaseTokenError,
+    FirebaseVerificationUnavailable,
+    verify_firebase_id_token,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -65,6 +76,13 @@ class OptimizerBudgetConfigurationError(RuntimeError):
 
 class OptimizerMonthlyBudgetExceeded(RuntimeError):
     pass
+
+
+class CreateAPIKeyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="My API key", min_length=1, max_length=80)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -749,10 +767,299 @@ async def verify_api_key(request: Request):
     return {"client_id": key_record.id, "key_name": key_record.label}
 
 
+async def verify_firebase_user(request: Request) -> dict[str, str]:
+    authorization = request.headers.get("authorization", "")
+    scheme, separator, token = authorization.partition(" ")
+    if not separator or scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="A Firebase ID token is required.")
+    try:
+        claims = await run_in_threadpool(verify_firebase_id_token, token.strip())
+    except FirebaseConfigurationError as exc:
+        logger.error("Firebase Authentication server configuration is unavailable.")
+        raise HTTPException(
+            status_code=503,
+            detail="Account authentication is temporarily unavailable.",
+        ) from exc
+    except FirebaseTokenError as exc:
+        raise HTTPException(status_code=401, detail="Firebase ID token is invalid.") from exc
+    except FirebaseVerificationUnavailable as exc:
+        logger.warning("Firebase ID-token verification service is unavailable.")
+        raise HTTPException(
+            status_code=503,
+            detail="Account authentication is temporarily unavailable.",
+        ) from exc
+
+    firebase_uid = claims.get("uid")
+    email = claims.get("email")
+    if (
+        not isinstance(firebase_uid, str)
+        or not firebase_uid
+        or not isinstance(email, str)
+        or not email.strip()
+    ):
+        raise HTTPException(status_code=401, detail="Firebase account identity is incomplete.")
+    if claims.get("email_verified") is not True:
+        raise HTTPException(
+            status_code=403,
+            detail="Verify your email address before using account features.",
+        )
+    return {"firebase_uid": firebase_uid, "email": email.strip().lower()}
+
+
+def get_or_create_firebase_user(identity: dict[str, str]) -> User:
+    db = SessionLocal()
+    firebase_uid = identity["firebase_uid"]
+    email = identity["email"]
+    try:
+        account = (
+            db.query(FirebaseAccount)
+            .filter(FirebaseAccount.firebase_uid == firebase_uid)
+            .one_or_none()
+        )
+        if account is not None:
+            user = db.query(User).filter(User.id == account.user_id).one_or_none()
+            if user is None:
+                raise RuntimeError("Firebase account points to a missing user record.")
+            return user
+
+        user = db.query(User).filter(User.email == email).one_or_none()
+        if user is None:
+            user = User(email=email)
+            db.add(user)
+            db.flush()
+        db.add(FirebaseAccount(user_id=user.id, firebase_uid=firebase_uid))
+        db.commit()
+        db.refresh(user)
+        return user
+    except IntegrityError as exc:
+        db.rollback()
+        account = (
+            db.query(FirebaseAccount)
+            .filter(FirebaseAccount.firebase_uid == firebase_uid)
+            .one_or_none()
+        )
+        if account is not None:
+            user = db.query(User).filter(User.id == account.user_id).one_or_none()
+            if user is not None:
+                return user
+        raise HTTPException(
+            status_code=409,
+            detail="This email is already linked to a different account.",
+        ) from exc
+    finally:
+        db.close()
+
+
 @app.get("/me")
 async def check_identity(auth: dict = Depends(verify_api_key)):
     """A quick test route to verify client authorization."""
     return {"status": "active", "client_id": auth["client_id"], "key_name": auth["key_name"]}
+
+
+@app.get("/account")
+async def get_account(identity: dict = Depends(verify_firebase_user)):
+    user = get_or_create_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        keys = (
+            db.query(GatewayAPIKey)
+            .filter(GatewayAPIKey.user_id == user.id)
+            .order_by(GatewayAPIKey.created_at.desc(), GatewayAPIKey.id.desc())
+            .all()
+        )
+    finally:
+        db.close()
+    return {
+        "id": user.id,
+        "email": user.email,
+        "api_keys": [
+            {
+                "id": key.id,
+                "label": key.label,
+                "is_active": key.is_active,
+                "created_at": key.created_at.isoformat() + "Z",
+            }
+            for key in keys
+        ],
+    }
+
+
+def get_account_api_key_ids(user_id: int) -> list[int]:
+    db = SessionLocal()
+    try:
+        return [
+            key_id
+            for (key_id,) in db.query(GatewayAPIKey.id)
+            .filter(GatewayAPIKey.user_id == user_id)
+            .all()
+        ]
+    finally:
+        db.close()
+
+
+@app.get("/account/analytics")
+async def get_account_analytics(
+    days: int = 7,
+    identity: dict = Depends(verify_firebase_user),
+):
+    user = get_or_create_firebase_user(identity)
+    return await get_analytics(
+        days,
+        {"client_ids": get_account_api_key_ids(user.id)},
+    )
+
+
+@app.post("/account/keys", status_code=201)
+async def create_account_api_key(
+    payload: CreateAPIKeyRequest,
+    identity: dict = Depends(verify_firebase_user),
+):
+    user = get_or_create_firebase_user(identity)
+    label = payload.label.strip()
+    if not label:
+        raise HTTPException(status_code=400, detail="API key label cannot be blank.")
+
+    db = SessionLocal()
+    try:
+        active_key_count = (
+            db.query(GatewayAPIKey)
+            .filter(
+                GatewayAPIKey.user_id == user.id,
+                GatewayAPIKey.is_active.is_(True),
+            )
+            .count()
+        )
+        if active_key_count >= 10:
+            raise HTTPException(
+                status_code=409,
+                detail="An account can have at most 10 active API keys.",
+            )
+        raw_key = f"gw_{secrets.token_urlsafe(32)}"
+        api_key = GatewayAPIKey(
+            user_id=user.id,
+            hashed_key=hash_api_key(raw_key),
+            token_balance=0,
+            is_active=True,
+            label=label,
+        )
+        db.add(api_key)
+        db.flush()
+        db.add(
+            GatewayWallet(
+                api_key_id=api_key.id,
+                balance_nanos=0,
+                reserved_nanos=0,
+            )
+        )
+        db.commit()
+        db.refresh(api_key)
+        return {
+            "id": api_key.id,
+            "label": api_key.label,
+            "api_key": raw_key,
+            "is_active": api_key.is_active,
+            "created_at": api_key.created_at.isoformat() + "Z",
+            "warning": "Copy this key now. It cannot be shown again.",
+            "wallet_balance_usd": "0",
+        }
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@app.delete("/account/keys/{key_id}", status_code=204)
+async def revoke_account_api_key(
+    key_id: int,
+    identity: dict = Depends(verify_firebase_user),
+):
+    user = get_or_create_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        api_key = (
+            db.query(GatewayAPIKey)
+            .filter(
+                GatewayAPIKey.id == key_id,
+                GatewayAPIKey.user_id == user.id,
+            )
+            .one_or_none()
+        )
+        if api_key is None:
+            raise HTTPException(status_code=404, detail="API key not found.")
+        api_key.is_active = False
+        db.commit()
+    finally:
+        db.close()
+
+
+@app.get("/account/wallet")
+async def get_account_wallet(identity: dict = Depends(verify_firebase_user)):
+    user = get_or_create_firebase_user(identity)
+    db = SessionLocal()
+    try:
+        wallets = (
+            db.query(GatewayWallet)
+            .join(GatewayAPIKey, GatewayWallet.api_key_id == GatewayAPIKey.id)
+            .filter(GatewayAPIKey.user_id == user.id)
+            .all()
+        )
+        key_ids = [wallet.api_key_id for wallet in wallets]
+        key_labels = {
+            key.id: key.label
+            for key in db.query(GatewayAPIKey)
+            .filter(GatewayAPIKey.user_id == user.id)
+            .all()
+        }
+        transactions = (
+            db.query(GatewayWalletTransaction)
+            .filter(GatewayWalletTransaction.api_key_id.in_(key_ids))
+            .order_by(GatewayWalletTransaction.created_at.desc())
+            .limit(20)
+            .all()
+            if key_ids
+            else []
+        )
+        pending_usage = (
+            db.query(GatewayWalletReservation)
+            .filter(
+                GatewayWalletReservation.api_key_id.in_(key_ids),
+                GatewayWalletReservation.state == "pending_usage",
+            )
+            .count()
+            if key_ids
+            else 0
+        )
+    finally:
+        db.close()
+
+    balance_nanos = sum(wallet.balance_nanos for wallet in wallets)
+    reserved_nanos = sum(wallet.reserved_nanos for wallet in wallets)
+    return {
+        "currency": "USD",
+        "balance_usd": format(Decimal(balance_nanos) / NANOS_PER_USD, "f"),
+        "reserved_usd": format(Decimal(reserved_nanos) / NANOS_PER_USD, "f"),
+        "available_usd": format(
+            Decimal(balance_nanos - reserved_nanos) / NANOS_PER_USD, "f"
+        ),
+        "pending_usage_reconciliation": pending_usage,
+        "recent_transactions": [
+            {
+                "id": transaction.id,
+                "key_label": key_labels.get(transaction.api_key_id),
+                "created_at": transaction.created_at.isoformat() + "Z",
+                "kind": transaction.kind,
+                "amount_usd": format(
+                    Decimal(transaction.amount_nanos) / NANOS_PER_USD, "f"
+                ),
+                "balance_after_usd": format(
+                    Decimal(transaction.balance_after_nanos) / NANOS_PER_USD, "f"
+                ),
+            }
+            for transaction in transactions
+        ],
+        "top_ups_enabled": False,
+    }
 
 
 @app.get("/wallet")
@@ -864,6 +1171,9 @@ async def list_provider_models(
 async def get_analytics(days: int = 7, auth: dict = Depends(verify_api_key)):
     if days not in {7, 30, 90}:
         raise HTTPException(status_code=400, detail="days must be 7, 30, or 90")
+    api_key_ids = auth.get("client_ids")
+    if api_key_ids is None:
+        api_key_ids = [auth["client_id"]]
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     start = now - timedelta(days=days - 1)
@@ -873,7 +1183,7 @@ async def get_analytics(days: int = 7, auth: dict = Depends(verify_api_key)):
         events = (
             db.query(GatewayUsageEvent)
             .filter(
-                GatewayUsageEvent.api_key_id == auth["client_id"],
+                GatewayUsageEvent.api_key_id.in_(api_key_ids),
                 GatewayUsageEvent.created_at >= start,
             )
             .order_by(GatewayUsageEvent.created_at.desc())
@@ -883,7 +1193,7 @@ async def get_analytics(days: int = 7, auth: dict = Depends(verify_api_key)):
         fee_records = (
             db.query(GatewayChargeEstimate)
             .filter(
-                GatewayChargeEstimate.api_key_id == auth["client_id"],
+                GatewayChargeEstimate.api_key_id.in_(api_key_ids),
                 GatewayChargeEstimate.usage_event_id.in_(event_ids),
             )
             .all()

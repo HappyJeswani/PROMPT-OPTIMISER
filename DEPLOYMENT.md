@@ -82,18 +82,35 @@ stream ends. `GET /wallet` reports balances, reserved funds, and unresolved
 usage-count holds.
 
 Gateway prices default to $0.50 per million final-provider input tokens and
-$1.00 per million final-provider output tokens. This code does not include
-customer registration, payment processing, wallet top-ups, an operator funding
-workflow, or automated reconciliation. Wallets therefore start at zero and
-generation requests return HTTP 402 until a wallet is funded through a secure,
-controlled process. Do not expose the gateway to customers or claim that it is
-ready to accept payments until funding, payment fulfillment, reconciliation,
-and operational monitoring are implemented and tested.
+$1.00 per million final-provider output tokens. Firebase Authentication now
+supports verified email/password and Google sign-in when enabled and configured.
+The backend verifies Firebase ID tokens and verified email claims before linking
+an account to its API keys. Authenticated users can create up to 10 active keys
+and revoke their own keys; plaintext key material is shown only at creation.
+Account-scoped analytics and wallet endpoints aggregate only keys owned by the
+signed-in Firebase account. New keys start with a zero USD wallet. Firebase
+Authentication does not fund wallets: payment processing, wallet top-ups, an
+operator funding workflow, and automated reconciliation are still not
+implemented. Generation therefore returns HTTP 402 until a wallet is funded
+through a secure, controlled process.
+Do not expose the gateway to customers or claim that it is ready to accept
+payments until funding, payment fulfillment, reconciliation, and operational
+monitoring are implemented and tested.
 
-`Base.metadata.create_all()` creates the wallet tables on startup; it does not
-migrate or alter existing tables. Review the production database backup and
-schema-creation process before deployment. The wallet ledger stores integer
-USD nanos to avoid floating-point balance arithmetic.
+To enable account sign-in, create a Firebase project and web app; enable Email /
+Password and Google in Firebase Authentication; configure the Vercel frontend
+with `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`,
+`NEXT_PUBLIC_FIREBASE_PROJECT_ID`, and `NEXT_PUBLIC_FIREBASE_APP_ID`; and set
+the backend-only `FIREBASE_SERVICE_ACCOUNT_JSON` secret on Render. Add the
+deployed Vercel domain to Firebase's authorized domains and configure the
+Google OAuth consent/supported domains in the Firebase project. Never place
+the service-account JSON in the frontend environment or source control. The
+local `.env.example` lists the variable names.
+
+`Base.metadata.create_all()` creates new wallet and Firebase-link tables on
+startup; it does not migrate or alter existing tables. Review the production
+database backup and schema-creation process before deployment. The wallet
+ledger stores integer USD nanos to avoid floating-point balance arithmetic.
 
 Authenticated endpoints are limited to 30 requests per gateway key per UTC
 minute by default (`RATE_LIMIT_REQUESTS_PER_MINUTE`). The counter is stored in
@@ -102,7 +119,8 @@ with `Retry-After`. This is a basic fixed-window abuse safeguard, not a billing
 limit: clients may make a burst up to the full allowance on either side of a
 minute boundary. Tune the cap for a pilot and add monitoring before opening
 access. `token_balance` is still not decremented and must not be represented as
-customer credits.
+customer credits. New customer keys are created with `token_balance=0` and use
+the separate USD wallet.
 
 Prompt processing currently sends the user's prompt to the configured Groq
 optimizer. Refinement/intent analysis and the subsequent complexity

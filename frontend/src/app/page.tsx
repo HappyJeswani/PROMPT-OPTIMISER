@@ -2,6 +2,18 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
+import {
+  GoogleAuthProvider,
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  type User as FirebaseUser,
+} from "@firebase/auth";
+import { getFirebaseAuth } from "../lib/firebase";
 
 type DailyUsage = {
   date: string;
@@ -59,6 +71,26 @@ type Wallet = {
   available_usd: string;
   pending_usage_reconciliation: number;
   top_ups_enabled: boolean;
+};
+
+type AccountAPIKey = {
+  id: number;
+  label: string | null;
+  is_active: boolean;
+  created_at: string;
+};
+
+type Account = {
+  id: number;
+  email: string;
+  api_keys: AccountAPIKey[];
+};
+
+type NewlyCreatedAPIKey = {
+  id: number;
+  label: string;
+  api_key: string;
+  warning: string;
 };
 
 const API_BASE =
@@ -169,9 +201,261 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [lastUpdated, setLastUpdated] = useState("");
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firebaseReady, setFirebaseReady] = useState(false);
+  const [firebaseConfigured, setFirebaseConfigured] = useState(false);
+  const [account, setAccount] = useState<Account | null>(null);
+  const [accountError, setAccountError] = useState("");
+  const [authMode, setAuthMode] = useState<"sign-in" | "sign-up">("sign-in");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authMessage, setAuthMessage] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [keyLabel, setKeyLabel] = useState("");
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [newlyCreatedKey, setNewlyCreatedKey] =
+    useState<NewlyCreatedAPIKey | null>(null);
+
+  const loadAccount = useCallback(async (user: FirebaseUser) => {
+    const token = await user.getIdToken();
+    const response = await fetch(`${API_BASE}/account`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(
+        typeof payload.detail === "string"
+          ? payload.detail
+          : `Account request failed (${response.status})`,
+      );
+    }
+    return payload as Account;
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unsubscribe = () => {};
+    void Promise.resolve()
+      .then(() => getFirebaseAuth())
+      .then(
+        (auth) => {
+          if (!active) return;
+          unsubscribe = onAuthStateChanged(
+            auth,
+            (user) => {
+              setFirebaseConfigured(true);
+              setFirebaseUser(user);
+              setFirebaseReady(true);
+              setAuthError("");
+              setAccountError("");
+              if (!user) {
+                setAccount(null);
+                return;
+              }
+              void loadAccount(user)
+                .then((accountData) => {
+                  if (active && auth.currentUser?.uid === user.uid) {
+                    setAccount(accountData);
+                  }
+                })
+                .catch((caught: unknown) => {
+                  if (active && auth.currentUser?.uid === user.uid) {
+                    setAccountError(
+                      caught instanceof Error
+                        ? caught.message
+                        : "Unable to load account.",
+                    );
+                  }
+                });
+            },
+            (caught) => {
+              setFirebaseReady(true);
+              setAuthError(caught.message);
+            },
+          );
+        },
+        (caught: unknown) => {
+          if (!active) return;
+          setFirebaseReady(true);
+          setAuthError(
+            caught instanceof Error
+              ? caught.message
+              : "Firebase sign-in is not configured.",
+          );
+        },
+      );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [loadAccount]);
+
+  const handleEmailAuth = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthError("");
+    setAuthMessage("");
+    try {
+      const auth = getFirebaseAuth();
+      if (authMode === "sign-up") {
+        const credential = await createUserWithEmailAndPassword(
+          auth,
+          authEmail.trim(),
+          authPassword,
+        );
+        await sendEmailVerification(credential.user);
+        await signOut(auth);
+        setAuthPassword("");
+        setAuthMessage(
+          "Account created. Verify your email using the link we sent, then sign in.",
+        );
+        return;
+      }
+      const credential = await signInWithEmailAndPassword(
+        auth,
+        authEmail.trim(),
+        authPassword,
+      );
+      if (!credential.user.emailVerified) {
+        await sendEmailVerification(credential.user);
+        await signOut(auth);
+        throw new Error(
+          "Verify your email first. We sent a fresh verification link.",
+        );
+      }
+      setAuthPassword("");
+      setAuthMessage("");
+    } catch (caught) {
+      setAuthError(
+        caught instanceof Error ? caught.message : "Could not sign in.",
+      );
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError("");
+    setAuthMessage("");
+    try {
+      await signInWithPopup(getFirebaseAuth(), new GoogleAuthProvider());
+    } catch (caught) {
+      setAuthError(
+        caught instanceof Error
+          ? caught.message
+          : "Google sign-in could not be completed.",
+      );
+    }
+  };
+
+  const handlePasswordReset = async () => {
+    setAuthError("");
+    setAuthMessage("");
+    if (!authEmail.trim()) {
+      setAuthError("Enter your email address to request a password reset.");
+      return;
+    }
+    try {
+      await sendPasswordResetEmail(getFirebaseAuth(), authEmail.trim());
+      setAuthMessage("If that account exists, a password-reset email was sent.");
+    } catch (caught) {
+      setAuthError(
+        caught instanceof Error
+          ? caught.message
+          : "Could not send a password-reset email.",
+      );
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOut(getFirebaseAuth());
+      disconnect();
+      setNewlyCreatedKey(null);
+    } catch (caught) {
+      setAuthError(
+        caught instanceof Error ? caught.message : "Could not sign out.",
+      );
+    }
+  };
+
+  const handleCreateAccountKey = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!firebaseUser) return;
+    setKeyBusy(true);
+    setAccountError("");
+    try {
+      const token = await firebaseUser.getIdToken();
+      const response = await fetch(`${API_BASE}/account/keys`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ label: keyLabel.trim() || "My API key" }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(
+          typeof payload.detail === "string"
+            ? payload.detail
+            : `API key creation failed (${response.status})`,
+        );
+      }
+      const created = payload as NewlyCreatedAPIKey;
+      setNewlyCreatedKey(created);
+      setKeyLabel("");
+      setAccount(await loadAccount(firebaseUser));
+    } catch (caught) {
+      setAccountError(
+        caught instanceof Error ? caught.message : "Could not create an API key.",
+      );
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleCopyNewKey = async () => {
+    if (!newlyCreatedKey) return;
+    try {
+      await navigator.clipboard.writeText(newlyCreatedKey.api_key);
+      setAccountError("");
+    } catch {
+      setAccountError(
+        "Clipboard access failed. Select and copy the key directly from the field.",
+      );
+    }
+  };
+
+  const handleRevokeAccountKey = async (key: AccountAPIKey) => {
+    if (!firebaseUser) return;
+    setAccountError("");
+    try {
+      const token = await firebaseUser.getIdToken();
+      const response = await fetch(`${API_BASE}/account/keys/${key.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const payload = await response.json();
+        throw new Error(
+          typeof payload.detail === "string"
+            ? payload.detail
+            : `API key revocation failed (${response.status})`,
+        );
+      }
+      if (newlyCreatedKey?.id === key.id) {
+        disconnect();
+        setNewlyCreatedKey(null);
+      }
+      setAccount(await loadAccount(firebaseUser));
+    } catch (caught) {
+      setAccountError(
+        caught instanceof Error ? caught.message : "Could not revoke API key.",
+      );
+    }
+  };
 
   const loadAnalytics = useCallback(async () => {
-    if (!apiKey) {
+    if (!apiKey && !firebaseUser) {
       setAnalytics(null);
       setWallet(null);
       return;
@@ -179,13 +463,19 @@ export default function Dashboard() {
     setLoading(true);
     setError("");
     try {
-      const headers = { "x-api-key": apiKey };
+      const headers: Record<string, string> = firebaseUser
+        ? { Authorization: `Bearer ${await firebaseUser.getIdToken()}` }
+        : { "x-api-key": apiKey };
+      const analyticsPath = firebaseUser
+        ? "/account/analytics"
+        : "/analytics";
+      const walletPath = firebaseUser ? "/account/wallet" : "/wallet";
       const [response, walletResponse] = await Promise.all([
-        fetch(`${API_BASE}/analytics?days=${period}`, {
+        fetch(`${API_BASE}${analyticsPath}?days=${period}`, {
           headers,
           cache: "no-store",
         }),
-        fetch(`${API_BASE}/wallet`, { headers, cache: "no-store" }),
+        fetch(`${API_BASE}${walletPath}`, { headers, cache: "no-store" }),
       ]);
       const [payload, walletPayload] = await Promise.all([
         response.json(),
@@ -213,17 +503,17 @@ export default function Dashboard() {
     } finally {
       setLoading(false);
     }
-  }, [apiKey, period]);
+  }, [apiKey, firebaseUser, period]);
 
   useEffect(() => {
-    if (!apiKey) return;
+    if (!apiKey && !firebaseUser) return;
     const initialLoad = window.setTimeout(() => void loadAnalytics(), 0);
     const timer = window.setInterval(() => void loadAnalytics(), 30_000);
     return () => {
       window.clearTimeout(initialLoad);
       window.clearInterval(timer);
     };
-  }, [apiKey, loadAnalytics]);
+  }, [apiKey, firebaseUser, loadAnalytics]);
 
   const handleConnect = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -292,6 +582,9 @@ export default function Dashboard() {
         <header className="topbar">
           <div className="breadcrumb">Workspace <span>/</span> Overview</div>
           <div className="topbar-right">
+            {firebaseUser && (
+              <span className="account-email">{firebaseUser.email}</span>
+            )}
             <span className={`connection-pill ${analytics ? "is-live" : ""}`}>
               <span className="status-dot" />
               {analytics ? "Connected" : "Not connected"}
@@ -300,7 +593,7 @@ export default function Dashboard() {
               className="icon-button"
               type="button"
               onClick={() => void loadAnalytics()}
-              disabled={!apiKey || loading}
+              disabled={(!apiKey && !firebaseUser) || loading}
               aria-label="Refresh analytics"
               title="Refresh analytics"
             >
@@ -310,6 +603,177 @@ export default function Dashboard() {
         </header>
 
         <div className="content">
+          <section className="account-panel" aria-labelledby="account-title">
+            <div className="account-panel-heading">
+              <div>
+                <div className="eyebrow">CUSTOMER ACCOUNT</div>
+                <h2 id="account-title">
+                  {firebaseUser ? "Account and API keys" : "Sign in or create an account"}
+                </h2>
+              </div>
+              {firebaseUser && (
+                <button
+                  className="secondary-button"
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                >
+                  Sign out
+                </button>
+              )}
+            </div>
+
+            {!firebaseReady ? (
+              <p className="account-muted">Checking account configuration…</p>
+            ) : !firebaseUser ? (
+              <div className="account-auth-content">
+                {!firebaseConfigured && (
+                  <p className="account-error" role="alert">{authError}</p>
+                )}
+                <div className="auth-mode-switch" aria-label="Account action">
+                  <button
+                    className={authMode === "sign-in" ? "auth-mode-active" : ""}
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("sign-in");
+                      setAuthError("");
+                      setAuthMessage("");
+                    }}
+                  >
+                    Sign in
+                  </button>
+                  <button
+                    className={authMode === "sign-up" ? "auth-mode-active" : ""}
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("sign-up");
+                      setAuthError("");
+                      setAuthMessage("");
+                    }}
+                  >
+                    Create account
+                  </button>
+                </div>
+                <form className="account-form" onSubmit={(event) => void handleEmailAuth(event)}>
+                  <label>
+                    Email
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      required
+                      value={authEmail}
+                      onChange={(event) => setAuthEmail(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Password
+                    <input
+                      type="password"
+                      autoComplete={authMode === "sign-up" ? "new-password" : "current-password"}
+                      minLength={6}
+                      required
+                      value={authPassword}
+                      onChange={(event) => setAuthPassword(event.target.value)}
+                    />
+                  </label>
+                  <button
+                    className="primary-button"
+                    type="submit"
+                    disabled={!firebaseConfigured}
+                  >
+                    {authMode === "sign-up" ? "Create account" : "Sign in"} <span>→</span>
+                  </button>
+                </form>
+                <div className="account-actions">
+                  {authMode === "sign-in" && (
+                    <button
+                      className="text-button"
+                      type="button"
+                      disabled={!firebaseConfigured}
+                      onClick={() => void handlePasswordReset()}
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={!firebaseConfigured}
+                    onClick={() => void handleGoogleSignIn()}
+                  >
+                    Continue with Google
+                  </button>
+                </div>
+                {authError && firebaseConfigured && (
+                  <p className="account-error" role="alert">{authError}</p>
+                )}
+                {authMessage && (
+                  <p className="account-success" role="status">{authMessage}</p>
+                )}
+              </div>
+            ) : (
+              <div className="account-management">
+                <form
+                  className="account-key-form"
+                  onSubmit={(event) => void handleCreateAccountKey(event)}
+                >
+                  <label>
+                    New key label
+                    <input
+                      maxLength={80}
+                      placeholder="e.g. Germany demo"
+                      value={keyLabel}
+                      onChange={(event) => setKeyLabel(event.target.value)}
+                    />
+                  </label>
+                  <button className="primary-button" type="submit" disabled={keyBusy}>
+                    {keyBusy ? "Creating…" : "Create API key"} <span>+</span>
+                  </button>
+                </form>
+                {accountError && (
+                  <p className="account-error" role="alert">{accountError}</p>
+                )}
+                {newlyCreatedKey && (
+                  <div className="new-key-notice" role="status">
+                    <strong>Copy your new key now. It will only be shown once.</strong>
+                    <code>{newlyCreatedKey.api_key}</code>
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={() => void handleCopyNewKey()}
+                    >
+                      Copy key
+                    </button>
+                    <span>New keys start with a $0 wallet. Payments and top-ups are not enabled.</span>
+                  </div>
+                )}
+                <div className="account-key-list">
+                  {(account?.api_keys ?? []).map((key) => (
+                    <div className="account-key-row" key={key.id}>
+                      <div>
+                        <strong>{key.label || "API key"}</strong>
+                        <span>
+                          {key.is_active ? "Active" : "Revoked"} · Created {formatDate(key.created_at)}
+                        </span>
+                      </div>
+                      {key.is_active && (
+                        <button
+                          className="text-button danger-button"
+                          type="button"
+                          onClick={() => void handleRevokeAccountKey(key)}
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {account && account.api_keys.length === 0 && (
+                    <p className="account-muted">You haven’t created an API key yet.</p>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+
           <section className="page-heading">
             <div>
               <div className="eyebrow">GATEWAY CONTROL PLANE</div>

@@ -58,6 +58,24 @@ class User(Base):
         return f"<User id={self.id} email={self.email}>"
 
 
+class FirebaseAccount(Base):
+    __tablename__ = "firebase_accounts"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+    )
+    firebase_uid = Column(String, unique=True, nullable=False, index=True)
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
 class GatewayAPIKey(Base):
     """
     Represents a single API key issued to a User.
