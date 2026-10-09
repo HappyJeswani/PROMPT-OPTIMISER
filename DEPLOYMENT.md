@@ -20,6 +20,9 @@ are subject to each provider's terms, quotas, and account eligibility.
    Render will read `render.yaml` and prepare the `relay-gateway` web service.
 3. Set the service's `DATABASE_URL` to the Neon connection string and
    `GROQ_API_KEY` to the server-side Groq key. Keep `APP_ENV=production`.
+   Configure `GROQ_OPTIMIZER_MONTHLY_BUDGET_USD` and the optimizer model's
+   current input/output prices using the variable names in `.env.example`.
+   Prompt optimization fails closed until all three values are set.
    Render's free web service sleeps after inactivity and its local filesystem
    is temporary; the app requires the configured PostgreSQL database and fails
    startup rather than silently using temporary SQLite in production.
@@ -65,10 +68,209 @@ scales to zero after inactivity. Vercel Hobby is intended for personal
 projects and has usage limits. Provider quotas and policies can change; check
 the provider dashboards before exposing the service to users.
 
-This deployment does not add user registration, billing, paid key limits,
-rate limiting, or administrator controls. The dashboard currently requires a
-gateway key, and requests continue to depend on the configured Groq account.
-The `token_balance` field currently is not checked or decremented by gateway
-requests. Treat this deployment as a private prototype: do not distribute
-gateway keys or invite public traffic until usage limits and rate limiting are
-implemented.
+The gateway now has a separate prepaid USD wallet and append-only usage debit
+ledger; it does not repurpose the legacy `token_balance` field. Requests reserve
+funds before final-provider inference, clamp generated output to 8,192 tokens,
+settle against final-provider-reported token usage after a successful response,
+and release reservations after upstream failures. Groq prompt-optimizer usage
+remains an operator expense and is not charged to the wallet. If a successful
+provider response omits usage, the reservation remains held for reconciliation
+instead of silently charging an estimate. Non-streaming responses expose
+`X-Gateway-Billing-Status` (`charged`, `pending-usage-reconciliation`, or
+`not-charged`); streaming responses identify that settlement completes when the
+stream ends. `GET /wallet` reports balances, reserved funds, and unresolved
+usage-count holds.
+
+Gateway prices default to $0.50 per million final-provider input tokens and
+$1.00 per million final-provider output tokens. This code does not include
+customer registration, payment processing, wallet top-ups, an operator funding
+workflow, or automated reconciliation. Wallets therefore start at zero and
+generation requests return HTTP 402 until a wallet is funded through a secure,
+controlled process. Do not expose the gateway to customers or claim that it is
+ready to accept payments until funding, payment fulfillment, reconciliation,
+and operational monitoring are implemented and tested.
+
+`Base.metadata.create_all()` creates the wallet tables on startup; it does not
+migrate or alter existing tables. Review the production database backup and
+schema-creation process before deployment. The wallet ledger stores integer
+USD nanos to avoid floating-point balance arithmetic.
+
+Authenticated endpoints are limited to 30 requests per gateway key per UTC
+minute by default (`RATE_LIMIT_REQUESTS_PER_MINUTE`). The counter is stored in
+PostgreSQL/SQLite and updated atomically, and excess requests receive HTTP 429
+with `Retry-After`. This is a basic fixed-window abuse safeguard, not a billing
+limit: clients may make a burst up to the full allowance on either side of a
+minute boundary. Tune the cap for a pilot and add monitoring before opening
+access. `token_balance` is still not decremented and must not be represented as
+customer credits.
+
+Prompt processing currently sends the user's prompt to the configured Groq
+optimizer. Refinement/intent analysis and the subsequent complexity
+classification are separate Groq API calls; the second call receives the
+already-refined prompt so model-tier selection follows refinement. Disclose
+third-party processing and review applicable provider terms before sending
+client data or selling access.
+
+The optimizer has a global monthly USD budget shared across gateway keys and
+workers. Before sending either optimizer call, the gateway reserves the
+worst-case estimated cost using UTF-8 input-size ceilings, bounded model
+outputs, and the configured per-million-token prices. After a successful
+analysis, it replaces the reservation with Groq-reported input/output token
+usage; when usage is unavailable, it conservatively retains the full
+reservation as spent. Reservations and spend are stored in the configured
+database. If the remaining monthly budget is insufficient, the request is
+rejected with HTTP 429 and is not forwarded to the customer-selected provider.
+
+Set all three optimizer budget variables for `GROQ_OPTIMIZER_MODEL`; the
+budget value is in USD and prices are USD per million input/output tokens.
+The `.env.example` price values (`$0.075` input and `$0.30` output per million
+tokens) were transcribed from the Groq console screenshot shared on
+2026-10-09 for `openai/gpt-oss-20b`. Confirm those rates in the account before
+using them; they are not fetched or verified dynamically. The optimizer caps its generated output at 2,048
+tokens for refinement and 64 tokens for classification. This is an application
+side estimate, not a provider-enforced billing limit: incorrect/stale prices,
+provider-side accounting differences, or taxes can make the Groq invoice
+differ. Re-check the configured prices when changing the optimizer model or
+when Groq changes pricing. Reservations that cannot be reconciled remain
+charged for that month, favoring a conservative cap over accidentally
+under-counting a failed upstream call.
+
+## Measuring routing quality and cost
+
+`evals/model_routing_cases.json` contains a small, provider-neutral starter set
+with low/medium/high expected tiers and answer-review criteria. Run
+`python -m evals.run_model_routing_eval --help` for options. Live requests
+require an explicit `--live` flag plus `GATEWAY_EVAL_URL`,
+`GATEWAY_EVAL_API_KEY`, and `GATEWAY_EVAL_PROVIDER_API_KEY` in the local
+environment or ignored root `.env` file (the variable names are listed in
+`.env.example`). Do not put credentials in command-line arguments or the
+report.
+
+For example, after setting those variables securely, run
+`python -m evals.run_model_routing_eval --live --provider anthropic --paired-claude --limit 3`.
+The runner executes three cases by default (the explicit `--limit 3` is shown
+for clarity). For each case, it calls the gateway, then calls Anthropic
+directly with the original prompt and the exact model selected by the gateway.
+Both calls can incur provider charges; the gateway call also incurs Groq
+optimizer cost. Review the prompts before running. The runner supports
+`anthropic`, `openai`, `gemini`, `deepseek`, and `groq`; Anthropic uses the
+gateway's `/v1/messages` protocol and the other providers use
+`/v1/chat/completions`. Paired before/after comparison is currently available
+for Anthropic only.
+
+The local `evals/routing-evaluation.json` report records selected model,
+latency, reported token usage, answer text, and the review criteria; it is
+ignored by Git. Optional model prices can be supplied as a JSON file keyed by
+exact model ID, with `input_usd_per_million_tokens` and
+`output_usd_per_million_tokens` values, to estimate per-answer cost. Estimates
+cover only the final provider and are not provider invoices. Optimizer usage
+is returned in `X-Gateway-Optimizer-Input-Tokens` and
+`X-Gateway-Optimizer-Output-Tokens` response headers. Include the exact
+`GROQ_OPTIMIZER_MODEL` price in the same file to estimate optimizer cost. The
+paired comparison reports raw input-token reduction and gross Claude API cost
+change including output tokens.
+`GATEWAY_PRICE_INPUT_USD_PER_MILLION_TOKENS` and
+`GATEWAY_PRICE_OUTPUT_USD_PER_MILLION_TOKENS` default to the proposed service
+rates of $0.50/M input and $1.00/M output. The evaluator estimates the gateway
+service fee on optimized final-provider usage, then reports client net savings
+as gross Claude API savings minus that service fee. It separately reports
+estimated optimizer cost and operator margin before hosting, payment
+processing, tax, and other costs. Evaluator outputs are pricing estimates and
+do not prove savings or answer quality. Production wallet charges use actual
+final-provider-reported usage, not the evaluator's model-price estimates. The
+service fee can exceed client savings, so do not represent a run as savings
+unless the answers are comparably useful and measured net savings are positive.
+Quality scores for both answers are left blank for human review. Expand the
+cases with representative, non-sensitive workloads before changing routing
+policy.
+
+If the selected Claude model is not known before the first comparison, run
+without `--prices`, then create a local price JSON keyed by the exact model ID
+returned in the report and run
+`python -m evals.run_model_routing_eval --reprice-report evals/routing-evaluation.json --prices evals/claude-api-prices.json`.
+This writes `evals/routing-evaluation-priced.json` without making any provider
+calls. Add the screenshot-confirmed Groq optimizer model price to that same
+file to include optimizer cost in the summary.
+
+## Claude CLI BYOK model routing (initial provider adapter)
+
+The authenticated `GET /v1/models?provider=<provider>` endpoint discovers live
+catalog entries for `anthropic`, `gemini`, `openai`, `deepseek`, and `groq`.
+Supply the gateway key in `x-api-key` or a Bearer token, plus the customer's
+provider key in `x-provider-api-key`. The model list is cached for five
+minutes using only a SHA-256 digest of the provider key as the cache key; the
+raw key is not persisted. Gemini entries are filtered to models that advertise
+`generateContent`.
+
+Catalog discovery proves only that a provider listed a model for that
+credential at the time of the check. It does not guarantee generation access,
+capacity, or that a model will remain available after the response.
+
+The gateway supports Anthropic Messages requests on `POST /v1/messages` when
+both headers are sent:
+
+- `x-api-key` or `Authorization: Bearer ...`: the gateway key.
+- `x-provider: anthropic` and `x-provider-api-key`: the customer's Anthropic
+  key. It is forwarded only to Anthropic and is not stored in the database.
+
+By default, the gateway classifies current Anthropic catalog entries named
+Haiku, Sonnet, and Opus as low, medium, and high respectively, and chooses
+only a matching entry returned for that customer's key. If a desired family
+is absent, it falls back to another recognized, available tier. Optional
+`ANTHROPIC_MODEL_LOW`, `ANTHROPIC_MODEL_MEDIUM`, and
+`ANTHROPIC_MODEL_HIGH` values override family selection only if those IDs are
+present in the customer's live catalog. Unknown Claude families are not
+guessed.
+
+Claude Code supports `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS`; custom headers require Claude Code v2.1.227 or
+later. Configure the gateway key as `ANTHROPIC_AUTH_TOKEN`, leave
+`ANTHROPIC_API_KEY` unset, and set the two custom headers above. This routes
+Claude Code through the gateway while keeping its gateway authentication
+separate from the customer's Anthropic key.
+
+Gemini, OpenAI, DeepSeek, and Groq customer-key generation routing are not
+available on `POST /v1/chat/completions`, which accepts the OpenAI Chat
+Completions protocol and uses the customer's `x-provider-api-key`. The supported
+providers are `gemini`, `openai`, `deepseek`, and `groq`. Model selection is
+based on the refined prompt's complexity and only on a model ID present in the
+live key-scoped catalog. Set optional provider tier overrides in the Render
+environment when an ID cannot be reliably classified by its public family
+name; an override is ignored unless that model is present in the live catalog.
+
+Example request (use a secret manager or local secure input for real keys):
+
+```powershell
+$headers = @{
+    Authorization = "Bearer <GATEWAY_KEY>"
+    "x-provider" = "gemini"
+    "x-provider-api-key" = "<CUSTOMER_GEMINI_KEY>"
+}
+$body = @{
+    model = "ignored-client-model"
+    messages = @(@{ role = "user"; content = "Summarize this paragraph." })
+} | ConvertTo-Json -Depth 8
+Invoke-RestMethod `
+    -Uri "https://<gateway-host>/v1/chat/completions" `
+    -Method Post `
+    -Headers $headers `
+    -ContentType "application/json" `
+    -Body $body
+```
+
+The client-supplied `model` is deliberately replaced by the router's live,
+key-accessible selection. The provider key is request-scoped and must never be
+put in browser code, saved to logs, or included in a support screenshot.
+
+These are text/chat-completions adapters, not a guarantee of identical support
+for every provider-specific feature. Tool/function calls, images, JSON modes,
+and streaming behavior depend on each provider's OpenAI-compatible API support
+and should be validated with that provider before relying on them. Claude Code
+uses `/v1/messages`; cross-provider translation of its full Anthropic protocol
+to Gemini/OpenAI/DeepSeek is not implemented.
+
+The low/medium/high assignment uses provider naming conventions or explicit
+operator overrides, not a centrally verified price/quality ranking. It does
+not yet prove that a selected tier is the cheapest model that meets a quality
+target. Build a measured prompt benchmark and pricing table before making that
+claim.

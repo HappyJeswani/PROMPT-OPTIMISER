@@ -1,0 +1,89 @@
+[
+  {
+    "id": "low-sort",
+    "expected_tier": "low",
+    "prompt": "Sort these numbers ascending: 8, 3, 5, 1.",
+    "review_criteria": [
+      "Returns the numbers in ascending order.",
+      "Does not add unnecessary explanation."
+    ]
+  },
+  {
+    "id": "low-rewrite",
+    "expected_tier": "low",
+    "prompt": "Rewrite this sentence in a polite, concise tone: Send me the report today.",
+    "review_criteria": [
+      "Preserves the request for the report today.",
+      "Uses a polite and concise tone."
+    ]
+  },
+  {
+    "id": "low-extract",
+    "expected_tier": "low",
+    "prompt": "Extract the city and date: The workshop is in Pune on 14 November.",
+    "review_criteria": [
+      "Identifies Pune as the city.",
+      "Identifies 14 November as the date."
+    ]
+  },
+  {
+    "id": "medium-explain",
+    "expected_tier": "medium",
+    "prompt": "Explain the difference between a process and a thread, and give one practical example of when a program benefits from each.",
+    "review_criteria": [
+      "Correctly distinguishes process and thread isolation/resources.",
+      "Gives a practical example for each.",
+      "Avoids claiming that threads always run in parallel."
+    ]
+  },
+  {
+    "id": "medium-compare",
+    "expected_tier": "medium",
+    "prompt": "Compare SQLite and PostgreSQL for a small web app that may grow to multiple server workers. Recommend one and state the trade-offs.",
+    "review_criteria": [
+      "Discusses deployment and concurrent access.",
+      "Accounts for the app potentially growing to multiple workers.",
+      "Makes a recommendation with realistic trade-offs."
+    ]
+  },
+  {
+    "id": "medium-plan",
+    "expected_tier": "medium",
+    "prompt": "Give a 4-step plan to debug a slow API endpoint. Include one measurement to collect at each step and keep the steps ordered.",
+    "review_criteria": [
+      "Provides exactly four ordered steps.",
+      "Includes a measurable observation for every step.",
+      "Starts with measurement before proposing optimization."
+    ]
+  },
+  {
+    "id": "high-debug",
+    "expected_tier": "high",
+    "prompt": "A Python service passes all tests with one worker but intermittently exceeds a per-customer quota with four workers. Explain a likely concurrency failure, propose a database-backed atomic fix, and describe a test that would expose the race.",
+    "review_criteria": [
+      "Explains why process-local counters are insufficient.",
+      "Proposes an atomic shared-database claim or equivalent.",
+      "Describes a concurrent test and the expected admission count."
+    ]
+  },
+  {
+    "id": "high-security",
+    "expected_tier": "high",
+    "prompt": "Design a secure BYOK API gateway request flow. Cover gateway authentication, customer-provider-key handling, prompt privacy, provider routing, rate limiting, and what must never be logged.",
+    "review_criteria": [
+      "Separates gateway authentication from provider credentials.",
+      "Addresses prompt/provider-key privacy and safe logging.",
+      "Includes server-enforced rate limiting and live model availability checks."
+    ]
+  },
+  {
+    "id": "high-reasoning",
+    "expected_tier": "high",
+    "prompt": "A service has a fixed monthly optimizer budget shared by concurrent requests. Explain how to prevent overspending during parallel requests, how to reconcile actual token usage, and what to do when usage is missing or reported cost exceeds the reservation.",
+    "review_criteria": [
+      "Uses an atomic shared reservation before upstream calls.",
+      "Reconciles reservations against reported usage.",
+      "Explains a conservative failure path for missing usage and estimation overruns."
+    ]
+  }
+]

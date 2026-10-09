@@ -9,6 +9,10 @@ type DailyUsage = {
   input_tokens: number;
   output_tokens: number;
   token_usage_reported_requests: number;
+  estimated_gateway_fee_usd: string;
+  estimated_gateway_fee_requests: number;
+  charged_gateway_fee_usd: string;
+  charged_gateway_fee_requests: number;
 };
 
 type UsageEvent = {
@@ -20,6 +24,8 @@ type UsageEvent = {
   input_tokens: number | null;
   output_tokens: number | null;
   status_code: number;
+  estimated_gateway_fee_usd: string | null;
+  charged_gateway_fee_usd: string | null;
 };
 
 type Analytics = {
@@ -36,10 +42,23 @@ type Analytics = {
     total_tokens: number;
     token_usage_reported_requests: number;
     requests_without_token_usage: number;
+    estimated_gateway_fee_usd: string;
+    estimated_gateway_fee_requests: number;
+    requests_without_fee_estimate: number;
+    charged_gateway_fee_usd: string;
+    charged_gateway_fee_requests: number;
   };
   daily: DailyUsage[];
   models: { model: string; requests: number }[];
   recent: UsageEvent[];
+};
+
+type Wallet = {
+  balance_usd: string;
+  reserved_usd: string;
+  available_usd: string;
+  pending_usage_reconciliation: number;
+  top_ups_enabled: boolean;
 };
 
 const API_BASE =
@@ -146,6 +165,7 @@ export default function Dashboard() {
   const [showKey, setShowKey] = useState(false);
   const [period, setPeriod] = useState<7 | 30 | 90>(7);
   const [analytics, setAnalytics] = useState<Analytics | null>(null);
+  const [wallet, setWallet] = useState<Wallet | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [lastUpdated, setLastUpdated] = useState("");
@@ -153,24 +173,34 @@ export default function Dashboard() {
   const loadAnalytics = useCallback(async () => {
     if (!apiKey) {
       setAnalytics(null);
+      setWallet(null);
       return;
     }
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(`${API_BASE}/analytics?days=${period}`, {
-        headers: { "x-api-key": apiKey },
-        cache: "no-store",
-      });
-      const payload = await response.json();
-      if (!response.ok) {
+      const headers = { "x-api-key": apiKey };
+      const [response, walletResponse] = await Promise.all([
+        fetch(`${API_BASE}/analytics?days=${period}`, {
+          headers,
+          cache: "no-store",
+        }),
+        fetch(`${API_BASE}/wallet`, { headers, cache: "no-store" }),
+      ]);
+      const [payload, walletPayload] = await Promise.all([
+        response.json(),
+        walletResponse.json(),
+      ]);
+      if (!response.ok || !walletResponse.ok) {
+        const failure = !response.ok ? payload : walletPayload;
         throw new Error(
-          typeof payload.detail === "string"
-            ? payload.detail
-            : `Analytics request failed (${response.status})`,
+          typeof failure.detail === "string"
+            ? failure.detail
+            : `Dashboard request failed (${response.status}/${walletResponse.status})`,
         );
       }
       setAnalytics(payload as Analytics);
+      setWallet(walletPayload as Wallet);
       setLastUpdated(new Date().toISOString());
     } catch (caught) {
       setError(
@@ -179,6 +209,7 @@ export default function Dashboard() {
           : "Unable to load gateway analytics.",
       );
       setAnalytics(null);
+      setWallet(null);
     } finally {
       setLoading(false);
     }
@@ -208,6 +239,7 @@ export default function Dashboard() {
     setDraftKey("");
     setApiKey("");
     setAnalytics(null);
+    setWallet(null);
     setError("");
   };
 
@@ -385,6 +417,24 @@ export default function Dashboard() {
             </article>
             <article className="metric-card">
               <div className="metric-top">
+                <span className="metric-label">Available wallet balance</span>
+                <span className="metric-glyph">$</span>
+              </div>
+              <div className="metric-value">
+                {wallet
+                  ? `$${Number(wallet.available_usd).toFixed(4)}`
+                  : "—"}
+              </div>
+              <div className="metric-foot">
+                {wallet?.pending_usage_reconciliation
+                  ? `${wallet.pending_usage_reconciliation} request(s) awaiting usage reconciliation`
+                  : wallet?.top_ups_enabled
+                    ? `$${Number(wallet.reserved_usd).toFixed(4)} reserved`
+                    : "Prepaid only · top-ups not enabled"}
+              </div>
+            </article>
+            <article className="metric-card">
+              <div className="metric-top">
                 <span className="metric-label">Success rate</span>
                 <span className="metric-glyph">✓</span>
               </div>
@@ -545,6 +595,7 @@ export default function Dashboard() {
                       <th>Model</th>
                       <th>Complexity</th>
                       <th>Input / output</th>
+                      <th>Gateway fee</th>
                       <th>Time</th>
                     </tr>
                   </thead>
@@ -572,6 +623,13 @@ export default function Dashboard() {
                           event.output_tokens === null
                             ? "Not reported"
                             : `${numberFormat.format(event.input_tokens)} / ${numberFormat.format(event.output_tokens)}`}
+                        </td>
+                        <td className="table-number">
+                          {event.charged_gateway_fee_usd !== null
+                            ? `$${Number(event.charged_gateway_fee_usd).toFixed(6)}`
+                            : event.estimated_gateway_fee_usd === null
+                              ? "—"
+                              : `est. $${Number(event.estimated_gateway_fee_usd).toFixed(6)}`}
                         </td>
                         <td className="table-time">
                           {formatDate(event.created_at)} · {formatTime(event.created_at)}

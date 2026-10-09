@@ -15,12 +15,15 @@ import datetime
 
 from sqlalchemy import (
     Column,
+    BigInteger,
     Integer,
     String,
     Boolean,
     DateTime,
+    Numeric,
     ForeignKey,
     Index,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 
@@ -63,8 +66,7 @@ class GatewayAPIKey(Base):
     This means even if someone steals our database, they can't use the keys.
     It's like storing a fingerprint instead of the actual key.
 
-    token_balance tracks how many tokens this key has left to spend.
-    When it hits 0, we block further requests.
+    token_balance is a legacy field and is not used for USD wallet accounting.
     """
 
     __tablename__ = "gateway_api_keys"
@@ -114,6 +116,134 @@ class GatewayUsageEvent(Base):
     input_tokens = Column(Integer, nullable=True)
     output_tokens = Column(Integer, nullable=True)
     status_code = Column(Integer, nullable=False)
+
+
+class GatewayChargeEstimate(Base):
+    __tablename__ = "gateway_charge_estimates"
+
+    id = Column(Integer, primary_key=True)
+    api_key_id = Column(Integer, ForeignKey("gateway_api_keys.id"), nullable=False)
+    usage_event_id = Column(
+        Integer,
+        ForeignKey("gateway_usage_events.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+        index=True,
+    )
+    model = Column(String, nullable=False)
+    input_tokens = Column(Integer, nullable=False)
+    output_tokens = Column(Integer, nullable=False)
+    input_price_usd_per_million = Column(Numeric(18, 8), nullable=False)
+    output_price_usd_per_million = Column(Numeric(18, 8), nullable=False)
+    estimated_fee_nanos = Column(BigInteger, nullable=False)
+    is_billable = Column(Boolean, nullable=False, default=False)
+
+
+class GatewayWallet(Base):
+    __tablename__ = "gateway_wallets"
+
+    api_key_id = Column(
+        Integer,
+        ForeignKey("gateway_api_keys.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    balance_nanos = Column(BigInteger, nullable=False, default=0)
+    reserved_nanos = Column(BigInteger, nullable=False, default=0)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        onupdate=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+    )
+
+
+class GatewayWalletReservation(Base):
+    __tablename__ = "gateway_wallet_reservations"
+
+    id = Column(String(36), primary_key=True)
+    api_key_id = Column(
+        Integer,
+        ForeignKey("gateway_api_keys.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+        index=True,
+    )
+    state = Column(String, nullable=False, default="pending")
+    reserved_nanos = Column(BigInteger, nullable=False)
+    input_price_usd_per_million = Column(Numeric(18, 8), nullable=False)
+    output_price_usd_per_million = Column(Numeric(18, 8), nullable=False)
+    model = Column(String, nullable=True)
+    usage_event_id = Column(
+        Integer,
+        ForeignKey("gateway_usage_events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
+class GatewayWalletTransaction(Base):
+    __tablename__ = "gateway_wallet_transactions"
+
+    id = Column(Integer, primary_key=True)
+    api_key_id = Column(
+        Integer,
+        ForeignKey("gateway_api_keys.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    reservation_id = Column(
+        String(36),
+        ForeignKey("gateway_wallet_reservations.id", ondelete="SET NULL"),
+        unique=True,
+        nullable=True,
+    )
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+        index=True,
+    )
+    kind = Column(String, nullable=False)
+    amount_nanos = Column(BigInteger, nullable=False)
+    balance_after_nanos = Column(BigInteger, nullable=False)
+
+
+class GatewayRateLimitBucket(Base):
+    __tablename__ = "gateway_rate_limit_buckets"
+    __table_args__ = (
+        UniqueConstraint(
+            "api_key_id",
+            "window_start",
+            name="uq_gateway_rate_limit_key_window",
+        ),
+        Index("ix_gateway_rate_limit_window", "window_start"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    api_key_id = Column(
+        Integer,
+        ForeignKey("gateway_api_keys.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    window_start = Column(DateTime, nullable=False)
+    request_count = Column(Integer, nullable=False)
+
+
+class GroqOptimizerMonthlyBudget(Base):
+    __tablename__ = "groq_optimizer_monthly_budgets"
+
+    month_start = Column(DateTime, primary_key=True, nullable=False)
+    spent_nanos = Column(BigInteger, nullable=False, default=0)
+    reserved_nanos = Column(BigInteger, nullable=False, default=0)
 
 
 # ---------------------------------------------------------------

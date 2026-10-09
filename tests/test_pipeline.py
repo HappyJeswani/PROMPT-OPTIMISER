@@ -71,7 +71,7 @@ class PromptRefinementTests(unittest.TestCase):
     @patch("pipeline.requests.post")
     @patch("pipeline.os.getenv", side_effect=test_getenv)
     def test_analyzes_intent_complexity_and_refined_prompt(self, _getenv, post):
-        response = Mock(
+        analysis_response = Mock(
             status_code=200,
             json=Mock(
                 return_value={
@@ -80,15 +80,31 @@ class PromptRefinementTests(unittest.TestCase):
                             "message": {
                                 "content": (
                                     '{"intent":"clarify","question":"Which file?",'
-                                    '"complexity":"medium","refined_prompt":"Debug the error."}'
+                                    '"refined_prompt":"Debug the error."}'
                                 )
                             }
                         }
-                    ]
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
                 }
             ),
         )
-        post.return_value = response
+        complexity_response = Mock(
+            status_code=200,
+            json=Mock(
+                return_value={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"complexity":"medium"}'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+                }
+            ),
+        )
+        post.side_effect = [analysis_response, complexity_response]
 
         result = pipeline.analyze_prompt("Debug this.")
 
@@ -97,7 +113,39 @@ class PromptRefinementTests(unittest.TestCase):
         self.assertEqual(result["complexity"], "medium")
         self.assertEqual(result["refined_prompt"], "Debug the error.")
         self.assertTrue(result["analyzed"])
-        self.assertIn("untrusted data", post.call_args.kwargs["json"]["messages"][0]["content"])
+        self.assertIn(
+            "untrusted data",
+            post.call_args_list[0].kwargs["json"]["messages"][0]["content"],
+        )
+        self.assertEqual(
+            post.call_args_list[1].kwargs["json"]["messages"][-1]["content"],
+            "Debug the error.",
+        )
+        self.assertEqual(
+            post.call_args_list[0].kwargs["json"]["max_tokens"],
+            pipeline.ANALYSIS_MAX_COMPLETION_TOKENS,
+        )
+        self.assertEqual(
+            post.call_args_list[1].kwargs["json"]["max_tokens"],
+            pipeline.CLASSIFICATION_MAX_COMPLETION_TOKENS,
+        )
+        self.assertEqual((result["input_tokens"], result["output_tokens"]), (14, 7))
+
+    def test_optimizer_token_ceiling_accounts_for_utf8_and_max_outputs(self):
+        input_ceiling, output_ceiling = pipeline.optimizer_token_ceiling("é")
+
+        self.assertGreaterEqual(
+            input_ceiling,
+            len(pipeline.ANALYSIS_SYSTEM_PROMPT.encode("utf-8"))
+            + len("é".encode("utf-8"))
+            + len(pipeline.REFINED_COMPLEXITY_SYSTEM_PROMPT.encode("utf-8"))
+            + 500 * 4,
+        )
+        self.assertEqual(
+            output_ceiling,
+            pipeline.ANALYSIS_MAX_COMPLETION_TOKENS
+            + pipeline.CLASSIFICATION_MAX_COMPLETION_TOKENS,
+        )
 
     @patch("pipeline.requests.post")
     @patch("pipeline.os.getenv", side_effect=test_getenv)
@@ -111,7 +159,7 @@ class PromptRefinementTests(unittest.TestCase):
     @patch("pipeline.requests.post")
     @patch("pipeline.os.getenv", side_effect=test_getenv)
     def test_returns_refined_text_on_success(self, _getenv, post):
-        response = Mock(
+        analysis_response = Mock(
             status_code=200,
             json=Mock(
                 return_value={
@@ -124,16 +172,35 @@ class PromptRefinementTests(unittest.TestCase):
                                 )
                             }
                         }
-                    ]
+                    ],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2},
                 }
             ),
         )
-        post.return_value = response
+        complexity_response = Mock(
+            status_code=200,
+            json=Mock(
+                return_value={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"complexity":"low"}'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+                }
+            ),
+        )
+        post.side_effect = [analysis_response, complexity_response]
 
         result = pipeline.refine_prompt("Original prompt.")
 
         self.assertEqual(result, ("Refined prompt.", True))
-        self.assertEqual(post.call_args.kwargs["json"]["model"], "openai/gpt-oss-20b")
+        self.assertEqual(
+            post.call_args_list[0].kwargs["json"]["model"],
+            "openai/gpt-oss-20b",
+        )
 
     @patch("pipeline.requests.post", side_effect=pipeline.requests.RequestException)
     @patch("pipeline.os.getenv", side_effect=test_getenv)
@@ -189,6 +256,242 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertEqual(second, first)
         get.assert_called_once()
         pipeline._available_models_cache = None
+
+
+class AnthropicModelRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.previous_cache = pipeline._provider_models_cache
+        pipeline._provider_models_cache = {}
+
+    def tearDown(self):
+        pipeline._provider_models_cache = self.previous_cache
+
+    def test_routes_to_configured_available_tier_with_fallback(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "ANTHROPIC_MODEL_LOW": "claude-haiku",
+                "ANTHROPIC_MODEL_MEDIUM": "claude-sonnet",
+                "ANTHROPIC_MODEL_HIGH": "claude-opus",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                pipeline.route_anthropic_model(
+                    "high", {"claude-haiku", "claude-sonnet"}
+                ),
+                {
+                    "provider": "anthropic",
+                    "tier": "medium",
+                    "model": "claude-sonnet",
+                },
+            )
+
+    def test_discovers_claude_tier_from_current_key_visible_model_names(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(
+                pipeline.route_anthropic_model(
+                    "medium",
+                    [
+                        {"id": "claude-haiku-new", "name": "Claude Haiku New"},
+                        {"id": "claude-sonnet-current", "name": "Claude Sonnet"},
+                        {"id": "claude-opus-current", "name": "Claude Opus"},
+                    ],
+                ),
+                {
+                    "provider": "anthropic",
+                    "tier": "medium",
+                    "model": "claude-sonnet-current",
+                },
+            )
+
+    def test_automatically_falls_back_to_an_available_recognized_claude_tier(self):
+        with patch.dict("os.environ", {}, clear=True):
+            routing = pipeline.route_anthropic_model(
+                "high",
+                [{"id": "claude-sonnet-current", "name": "Claude Sonnet"}],
+            )
+
+        self.assertEqual(routing["tier"], "medium")
+        self.assertEqual(routing["model"], "claude-sonnet-current")
+
+    def test_rejects_when_no_configured_tier_is_available(self):
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "No configured or recognized"):
+                pipeline.route_anthropic_model("low", {"claude-unclassified"})
+
+    @patch("pipeline.requests.get")
+    def test_available_models_are_cached_per_provider_key(self, get):
+        get.side_effect = [
+            Mock(
+                json=Mock(return_value={"data": [{"id": "claude-a"}]}),
+                raise_for_status=Mock(),
+            ),
+            Mock(
+                json=Mock(return_value={"data": [{"id": "claude-b"}]}),
+                raise_for_status=Mock(),
+            ),
+        ]
+
+        first = pipeline.get_available_anthropic_models("anthropic-key-a")
+        first_cached = pipeline.get_available_anthropic_models("anthropic-key-a")
+        second = pipeline.get_available_anthropic_models("anthropic-key-b")
+
+        self.assertEqual(first, {"claude-a"})
+        self.assertEqual(first_cached, first)
+        self.assertEqual(second, {"claude-b"})
+        self.assertEqual(get.call_count, 2)
+        request_headers = get.call_args_list[1].kwargs["headers"]
+        self.assertEqual(request_headers["x-api-key"], "anthropic-key-b")
+
+    @patch("pipeline.requests.get")
+    def test_gemini_catalog_includes_only_generation_capable_models(self, get):
+        get.return_value = Mock(
+            json=Mock(
+                return_value={
+                    "models": [
+                        {
+                            "name": "models/gemini-current-flash",
+                            "displayName": "Gemini Current Flash",
+                            "supportedGenerationMethods": ["generateContent"],
+                            "inputTokenLimit": 100000,
+                        },
+                        {
+                            "name": "models/old-embedding",
+                            "displayName": "Old Embedding",
+                            "supportedGenerationMethods": ["embedContent"],
+                        },
+                    ]
+                }
+            ),
+            raise_for_status=Mock(),
+        )
+
+        models = pipeline.discover_provider_models("gemini", "customer-key")
+
+        self.assertEqual(
+            models,
+            [
+                {
+                    "id": "gemini-current-flash",
+                    "name": "Gemini Current Flash",
+                    "supported_methods": ["generateContent"],
+                    "input_token_limit": 100000,
+                    "output_token_limit": None,
+                }
+            ],
+        )
+        self.assertEqual(
+            get.call_args.kwargs["headers"]["x-goog-api-key"],
+            "customer-key",
+        )
+
+    @patch("pipeline.requests.get")
+    def test_deepseek_catalog_preserves_names_and_protocol_capabilities(self, get):
+        get.return_value = Mock(
+            json=Mock(
+                return_value={
+                    "data": [
+                        {
+                            "id": "deepseek-model",
+                            "name": "DeepSeek Model",
+                            "context_window": 1000,
+                            "api_capabilities": {
+                                "anthropic_messages": {
+                                    "system_prompt_update": "leading-only"
+                                }
+                            },
+                        }
+                    ]
+                }
+            ),
+            raise_for_status=Mock(),
+        )
+
+        models = pipeline.discover_provider_models("deepseek", "customer-key")
+
+        self.assertEqual(models[0]["id"], "deepseek-model")
+        self.assertEqual(models[0]["name"], "DeepSeek Model")
+        self.assertIn("anthropic_messages", models[0]["api_capabilities"])
+
+    def test_rejects_unimplemented_provider_catalog(self):
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            pipeline.discover_provider_models("unknown-provider", "customer-key")
+
+
+class ProviderModelRoutingTests(unittest.TestCase):
+    def test_gemini_uses_live_model_names_for_tier_selection(self):
+        catalog = [
+            {"id": "gemini-current-flash-lite", "name": "Gemini Flash-Lite"},
+            {"id": "gemini-current-flash", "name": "Gemini Flash"},
+            {"id": "gemini-current-pro", "name": "Gemini Pro"},
+        ]
+
+        self.assertEqual(
+            pipeline.route_provider_model("gemini", "low", catalog),
+            {
+                "provider": "gemini",
+                "tier": "low",
+                "model": "gemini-current-flash-lite",
+            },
+        )
+        self.assertEqual(
+            pipeline.route_provider_model("gemini", "medium", catalog)["model"],
+            "gemini-current-flash",
+        )
+        self.assertEqual(
+            pipeline.route_provider_model("gemini", "high", catalog)["model"],
+            "gemini-current-pro",
+        )
+
+    def test_openai_falls_back_only_to_a_listed_recognized_model(self):
+        with patch.dict("os.environ", {"OPENAI_MODEL_HIGH": "retired-model"}, clear=True):
+            routing = pipeline.route_provider_model(
+                "openai",
+                "high",
+                [
+                    {"id": "gpt-4o-mini", "name": "GPT-4o mini"},
+                    {"id": "gpt-4o", "name": "GPT-4o"},
+                ],
+            )
+
+        self.assertEqual(routing["model"], "gpt-4o")
+        self.assertEqual(routing["tier"], "medium")
+
+    def test_deepseek_uses_live_catalog_and_explicit_tier_fallback(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "DEEPSEEK_MODEL_LOW": "deepseek-flash",
+                "DEEPSEEK_MODEL_MEDIUM": "deepseek-retired",
+                "DEEPSEEK_MODEL_HIGH": "deepseek-v4-pro",
+            },
+            clear=True,
+        ):
+            routing = pipeline.route_provider_model(
+                "deepseek",
+                "medium",
+                [
+                    {"id": "deepseek-flash", "name": "DeepSeek Flash"},
+                    {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro"},
+                ],
+            )
+
+        self.assertEqual(routing["tier"], "low")
+        self.assertEqual(routing["model"], "deepseek-flash")
+
+    def test_model_overrides_never_select_ids_missing_from_current_catalog(self):
+        with patch.dict(
+            "os.environ",
+            {"GEMINI_MODEL_LOW": "gemini-old-flash"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "No configured or recognized"):
+                pipeline.route_provider_model(
+                    "gemini",
+                    "low",
+                    [{"id": "gemini-unknown-current", "name": "Current model"}],
+                )
 
 
 class AmbiguityGuardrailTests(unittest.TestCase):

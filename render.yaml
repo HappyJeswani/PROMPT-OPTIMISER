@@ -9,9 +9,27 @@ services:
     envVars:
       - key: APP_ENV
         value: production
+      - key: RATE_LIMIT_REQUESTS_PER_MINUTE
+        value: "30"
       - key: DATABASE_URL
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_OPTIMIZER_MONTHLY_BUDGET_USD
+        sync: false
+      - key: GROQ_OPTIMIZER_INPUT_USD_PER_MILLION_TOKENS
+        sync: false
+      - key: GROQ_OPTIMIZER_OUTPUT_USD_PER_MILLION_TOKENS
+        sync: false
+      - key: GATEWAY_PRICE_INPUT_USD_PER_MILLION_TOKENS
+        value: "0.50"
+      - key: GATEWAY_PRICE_OUTPUT_USD_PER_MILLION_TOKENS
+        value: "1.00"
       - key: FRONTEND_ORIGINS
+        sync: false
+      - key: ANTHROPIC_MODEL_LOW
+        sync: false
+      - key: ANTHROPIC_MODEL_MEDIUM
+        sync: false
+      - key: ANTHROPIC_MODEL_HIGH
         sync: false
