@@ -57,7 +57,12 @@ deployment key:
    backend. Add additional comma-separated origins only when needed.
 4. In Vercel, configure `NEXT_PUBLIC_FIREBASE_API_KEY`,
    `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, and
-   `NEXT_PUBLIC_FIREBASE_APP_ID` for Production, then redeploy. These values
+   `NEXT_PUBLIC_FIREBASE_APP_ID` for Production. For Paddle Sandbox also add
+   `NEXT_PUBLIC_PADDLE_ENVIRONMENT=sandbox` and
+   `NEXT_PUBLIC_PADDLE_CLIENT_TOKEN` using the Sandbox client-side token from
+   Paddle. These are frontend configuration values; the client-side token is
+   designed to be public and should be restricted to your approved website
+   domain in Paddle. Then redeploy. Firebase values
    identify the Firebase web app; the separate Firebase service-account JSON
    stays server-side in Render.
 5. Open the site root to view the public landing page, select **Create
@@ -128,8 +133,11 @@ credit.
 The frontend routes are `/` (public landing page), `/login` (email/password
 and Google sign-in/sign-up), `/dashboard` (usage overview), and
 `/dashboard/keys`, `/dashboard/billing`, `/dashboard/analytics`, and
-`/dashboard/feedback` (authenticated account pages). A signed-out visitor to
-an account page is redirected to `/login`. The public landing and account UI
+`/dashboard/feedback` (authenticated account pages). Set the Paddle Sandbox
+default payment link to `https://<your-vercel-domain>/pay`; that route loads
+Paddle.js, initializes it using the public Sandbox client-side token, and opens
+the transaction referenced by Paddle's `_ptxn` query parameter. A signed-out
+visitor to an account page is redirected to `/login`. The public landing and account UI
 are customer-facing, but the site still needs operator-provided business
 identity, support contact, and reviewed privacy, terms, refund, and dispute
 policies before being presented as a production-ready paid service. Do not
