@@ -1204,6 +1204,9 @@ class AnalyticsEndpointTests(unittest.TestCase):
             analytics.json()["summary"]["charged_gateway_fee_usd"], "0.0007"
         )
         self.assertEqual(
+            analytics.json()["summary"]["requests_without_fee_estimate"], 3
+        )
+        self.assertEqual(
             analytics.json()["recent"][0]["charged_gateway_fee_usd"], "0.0007"
         )
 

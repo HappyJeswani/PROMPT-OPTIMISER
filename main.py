@@ -1213,6 +1213,7 @@ async def get_analytics(days: int = 7, auth: dict = Depends(verify_api_key)):
         for charge in fee_records
         if charge.is_billable
     }
+    fee_record_event_ids = set(estimates_by_event) | set(charges_by_event)
     daily = {}
     for offset in range(days):
         day = (start + timedelta(days=offset)).date().isoformat()
@@ -1283,7 +1284,7 @@ async def get_analytics(days: int = 7, auth: dict = Depends(verify_api_key)):
                 Decimal(estimated_fee_nanos) / NANOS_PER_USD, "f"
             ),
             "estimated_gateway_fee_requests": len(estimates_by_event),
-            "requests_without_fee_estimate": len(events) - len(estimates_by_event),
+            "requests_without_fee_estimate": len(events) - len(fee_record_event_ids),
             "charged_gateway_fee_usd": format(
                 Decimal(
                     sum(
