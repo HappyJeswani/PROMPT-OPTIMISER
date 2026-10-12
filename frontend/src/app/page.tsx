@@ -7,13 +7,106 @@ import "./landing.css";
 const MODELS = ["OpenAI model", "Anthropic model", "Gemini model", "DeepSeek model", "Groq model"];
 type Row = { id: number; model: string; ms: number; cost: string };
 
-const TABS = [
-  { id: "routing", title: "Automatic model routing", text: "Match model to task" },
-  { id: "optimize", title: "Prompt optimization", text: "Refine, keep intent" },
-  { id: "masking", title: "PII & secret masking", text: "Redact before forwarding" },
-  { id: "fluff", title: "Fluff removal", text: "Trim courtesy phrases" },
-  { id: "ambiguity", title: "Ambiguity guardrail", text: "Ask for a clear target" },
-] as const;
+type Seg = { t: string; k?: "red" | "gone" | "new" };
+type Step = { segs: Seg[]; status: string };
+type Scenario = { label: string; steps: Step[]; result: { tone: "ok" | "stop"; text: string } };
+
+const STAGES = [
+  { name: "Mask", title: "PII & secret masking", note: "Redacts detected emails, phone numbers and common API tokens before forwarding. Pattern-based, not comprehensive protection for every kind of personal data." },
+  { name: "Trim", title: "Fluff removal", note: "Trims certain courtesy phrases, such as \u201cplease\u201d or \u201cthanks\u201d, from prompt boundaries." },
+  { name: "Guard", title: "Ambiguity guardrail", note: "Catches certain vague coding requests, like \u201cfix this\u201d with no filename, and asks for a clearer target." },
+  { name: "Refine", title: "Prompt optimization", note: "Cleans up and refines the request while aiming to preserve its intent and constraints." },
+  { name: "Route", title: "Automatic model routing", note: "Classifies request complexity and selects an available model tier, avoiding an unnecessarily powerful model for the task." },
+];
+
+const BODY = "write a Python function to sort a list of dicts by a nested key.";
+const KEY_LINE = " My key is ";
+
+const SCENARIOS: Scenario[] = [
+  {
+    label: "Chatty coding prompt",
+    result: { tone: "ok", text: "Forwarded \u2192 lighter model tier" },
+    steps: [
+      { status: "Incoming prompt", segs: [{ t: `Hi! Can you please ${BODY}${KEY_LINE}sk-ant-api03-abc123xyz. Thanks!` }] },
+      { status: "Found 1 API token \u2192 masked", segs: [{ t: `Hi! Can you please ${BODY}${KEY_LINE}` }, { t: "[REDACTED]", k: "red" }, { t: ". Thanks!" }] },
+      { status: "Removed the greeting, \u201ccan you please\u201d and \u201cthanks\u201d", segs: [{ t: "Hi! Can you please ", k: "gone" }, { t: `${BODY}${KEY_LINE}` }, { t: "[REDACTED]", k: "red" }, { t: ".", }, { t: " Thanks!", k: "gone" }] },
+      { status: "Specific enough \u2014 passes the guardrail", segs: [{ t: `${BODY}${KEY_LINE}` }, { t: "[REDACTED]", k: "red" }, { t: "." }] },
+      { status: "Request tightened, intent preserved", segs: [{ t: "Write a Python function that sorts a list of dicts by a nested key.", k: "new" }, { t: `${KEY_LINE}` }, { t: "[REDACTED]", k: "red" }, { t: "." }] },
+      { status: "Simple coding task \u2192 routed to a lighter tier", segs: [{ t: "Write a Python function that sorts a list of dicts by a nested key." }, { t: `${KEY_LINE}` }, { t: "[REDACTED]", k: "red" }, { t: "." }] },
+    ],
+  },
+  {
+    label: "Vague request",
+    result: { tone: "stop", text: "Gateway Clarification Required \u2014 which file or snippet should be changed? Nothing was sent upstream." },
+    steps: [
+      { status: "Incoming prompt", segs: [{ t: "Please fix this." }] },
+      { status: "Nothing sensitive found", segs: [{ t: "Please fix this." }] },
+      { status: "Removed the leading \u201cplease\u201d", segs: [{ t: "Please ", k: "gone" }, { t: "fix this." }] },
+      { status: "Vague command with no target file \u2192 stopped here", segs: [{ t: "fix this." }] },
+    ],
+  },
+];
+
+function Pipeline() {
+  const [si, setSi] = useState(0);
+  const [step, setStep] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const scenario = SCENARIOS[si];
+  const last = scenario.steps.length - 1;
+
+  useEffect(() => {
+    if (paused) return;
+    const timer = setTimeout(() => {
+      if (step < last) setStep(step + 1);
+      else {
+        setSi((si + 1) % SCENARIOS.length);
+        setStep(0);
+      }
+    }, step === last ? 4200 : step === 0 ? 1800 : 2000);
+    return () => clearTimeout(timer);
+  }, [step, si, last, paused]);
+
+  const active = step - 1;
+  const stage = STAGES[Math.max(active, 0)];
+  const current = scenario.steps[step];
+
+  return (
+    <div className="lp-pipe" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}>
+      <div className="lp-scn" role="tablist" aria-label="Example prompts">
+        {SCENARIOS.map((s, i) => (
+          <button key={s.label} role="tab" aria-selected={i === si} className={i === si ? "on" : ""} onClick={() => { setSi(i); setStep(0); }}>{s.label}</button>
+        ))}
+      </div>
+
+      <div className="lp-rail">
+        {STAGES.map((s, i) => {
+          const skipped = i > last - 1;
+          const state = skipped ? "skip" : i < active ? "done" : i === active ? "now" : "";
+          return (
+            <button key={s.name} className={`lp-node ${state}`} disabled={skipped} onClick={() => setStep(i + 1)} aria-label={s.title}>
+              <i>{i + 1}</i><span>{s.name}</span>
+            </button>
+          );
+        })}
+        <div className="lp-rail-fill" style={{ width: `${Math.min(Math.max(active, 0), STAGES.length - 1) / (STAGES.length - 1) * 100}%`, opacity: active < 0 ? 0 : 1 }} />
+      </div>
+
+      <div className="lp-prompt">
+        <div className="lp-prompt-bar"><b /><b /><b /><span>live demo · sample prompt · not a real request</span></div>
+        <p key={`${si}-${step}`} className="lp-prompt-text">
+          {current.segs.map((seg, i) => <span key={i} className={seg.k ? `s-${seg.k}` : undefined}>{seg.t}</span>)}
+        </p>
+        <div className="lp-prompt-status"><i className={step === last ? scenario.result.tone : ""} />{current.status}</div>
+        <div className={`lp-result ${step === last ? `on ${scenario.result.tone}` : ""}`}>{scenario.result.text}</div>
+      </div>
+
+      <div className="lp-note" key={`n-${stage.name}-${active}`}>
+        <strong>{active < 0 ? "Every request passes through five stages" : stage.title}</strong>
+        <span>{active < 0 ? "Watch a prompt travel through Relay, or hover to pause and click a stage." : stage.note}</span>
+      </div>
+    </div>
+  );
+}
 
 function Reveal({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -64,7 +157,6 @@ export default function LandingPage() {
   const page = useRef<HTMLElement>(null);
   const [rows, setRows] = useState<Row[]>([]);
   const [total, setTotal] = useState(0);
-  const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("routing");
 
   useEffect(() => {
     let id = 0;
@@ -162,68 +254,7 @@ export default function LandingPage() {
               <h2>What Relay does for every request</h2>
               <p>One endpoint in front of your models, so every request is routed and cleaned up automatically.</p>
             </div>
-            <div className="lp-tabs">
-              <div className="lp-tablist" role="tablist">
-                {TABS.map((item) => (
-                  <button key={item.id} role="tab" aria-selected={tab === item.id} className={`lp-tab ${tab === item.id ? "on" : ""}`} onClick={() => setTab(item.id)}>
-                    <strong>{item.title}</strong><small>{item.text}</small>
-                  </button>
-                ))}
-              </div>
-              <div className="lp-panel" key={tab} role="tabpanel">
-                {tab === "routing" && (
-                  <>
-                    <strong>Automatic model routing · illustrative</strong>
-                    <div className="lp-list">
-                      <div className="lp-item"><span>Simple request</span><span>→ lighter model tier</span></div>
-                      <div className="lp-item"><span>Complex request</span><span>→ more capable tier</span></div>
-                    </div>
-                    <small style={{ color: "var(--muted)" }}>Classifies request complexity and selects an available model tier, avoiding an unnecessarily powerful model for the task.</small>
-                  </>
-                )}
-                {tab === "optimize" && (
-                  <>
-                    <strong>Prompt optimization · illustrative</strong>
-                    <div className="lp-list">
-                      <div className="lp-item"><span>Before</span><span>Rambling, loosely worded request</span></div>
-                      <div className="lp-item"><span>After</span><span>Clear, refined request</span></div>
-                    </div>
-                    <small style={{ color: "var(--muted)" }}>Cleans up and refines the request while aiming to preserve its intent and constraints.</small>
-                  </>
-                )}
-                {tab === "masking" && (
-                  <>
-                    <strong>PII &amp; secret masking · illustrative</strong>
-                    <div className="lp-list">
-                      <div className="lp-item"><span>Email</span><code>[REDACTED]</code><span className="lp-tag">Masked</span></div>
-                      <div className="lp-item"><span>Phone number</span><code>[REDACTED]</code><span className="lp-tag">Masked</span></div>
-                      <div className="lp-item"><span>API token</span><code>[REDACTED]</code><span className="lp-tag">Masked</span></div>
-                    </div>
-                    <small style={{ color: "var(--muted)" }}>Redacts detected emails, phone numbers and common API tokens before forwarding. Pattern-based, not comprehensive protection for every kind of personal data.</small>
-                  </>
-                )}
-                {tab === "fluff" && (
-                  <>
-                    <strong>Conversational fluff removal · illustrative</strong>
-                    <div className="lp-list">
-                      <div className="lp-item"><span>Before</span><span>&quot;Please summarize this, thanks!&quot;</span></div>
-                      <div className="lp-item"><span>After</span><span>&quot;Summarize this&quot;</span></div>
-                    </div>
-                    <small style={{ color: "var(--muted)" }}>Trims certain courtesy phrases, such as &ldquo;please&rdquo; or &ldquo;thanks&rdquo;, from prompt boundaries.</small>
-                  </>
-                )}
-                {tab === "ambiguity" && (
-                  <>
-                    <strong>Ambiguity guardrail · illustrative</strong>
-                    <div className="lp-list">
-                      <div className="lp-item"><span>Request</span><span>&quot;Fix this&quot;</span></div>
-                      <div className="lp-item"><span>Relay</span><span>Which file should I fix?</span></div>
-                    </div>
-                    <small style={{ color: "var(--muted)" }}>Catches certain vague coding requests, like &ldquo;fix this&rdquo; with no filename, and asks for a clearer target.</small>
-                  </>
-                )}
-              </div>
-            </div>
+            <Pipeline />
           </Reveal>
         </section>
 
