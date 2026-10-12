@@ -1,0 +1,278 @@
+<section class="chapter">
+<h1><span class="num">Chapter 10</span>The Prompt Pipeline (L1–L5)</h1>
+<p>The pipeline in <code>pipeline.py</code> is Relay's distinctive feature. It treats a prompt as something to be cleaned, understood, sized and only then dispatched.</p>
+<div class="figure"><div class="stack">
+<div class="box-diagram"><div class="node dark"><b>L1</b><small>Secret masking</small></div><div class="node"><b>L2</b><small>Fluff stripping</small></div><div class="node"><b>L3</b><small>Analysis &amp; refinement</small></div><div class="node"><b>L4</b><small>Complexity routing</small></div><div class="node dark"><b>L5</b><small>Clarify guardrail</small></div></div></div>
+<div class="cap">Figure 10.1 — The five layers. L5 can short-circuit before L4's provider call is made.</div></div>
+
+<h2>10.1 L1 — Secret and personal-data masking</h2>
+<p>The sanitiser applies a list of eleven compiled regular expressions and replaces each match with <code>[REDACTED]</code>.</p>
+<table><caption>Table 10.1 — Masked patterns</caption>
+<tr><th style="width:30%">Pattern family</th><th>Examples of what is caught</th></tr>
+<tr><td>Anthropic keys</td><td><code>sk-ant-…</code></td></tr>
+<tr><td>Generic <code>sk-</code> keys</td><td>OpenAI, DeepSeek and look-alikes</td></tr>
+<tr><td>Groq keys</td><td><code>gsk_…</code></td></tr>
+<tr><td>Gemini keys</td><td><code>AIzaSy…</code></td></tr>
+<tr><td>GitHub tokens</td><td><code>ghp_…</code> style tokens</td></tr>
+<tr><td>Slack tokens</td><td><code>xox…</code> style tokens</td></tr>
+<tr><td>Email addresses</td><td>user@domain.tld</td></tr>
+<tr><td>Phone numbers</td><td>common international and national forms</td></tr>
+<tr><td>Bearer tokens</td><td><code>Bearer eyJ…</code></td></tr>
+<tr><td>Assignments</td><td><code>api_key=…</code>, <code>secret: …</code> style</td></tr>
+<tr><td>AWS access key ids</td><td><code>AKIA…</code></td></tr>
+</table>
+<p><code>sanitize_message_content</code> accepts either a string or the Anthropic/OpenAI multimodal list form and masks the <code>text</code> of every text block, leaving images and other blocks intact. It is applied to every message in the conversation, so a secret pasted three turns ago is not re-sent to a provider.</p>
+<div class="callout warn"><b class="t">Limits of pattern masking</b><p>Regex masking is a best-effort control. It cannot recognise a secret with no distinctive prefix, a password in prose, or personal data such as names and addresses. It reduces accidental leakage; it is not a data-loss-prevention system. The landing page and the book's limitations chapter describe it as such.</p></div>
+
+<h2>10.2 L2 — Fluff stripping</h2>
+<p>Leading pleasantries ("hi", "hello", "good morning", "please", "kindly", "can you please", "I was wondering if you could", and so on) and a trailing "thanks" are removed with anchored patterns. The reasoning is economic: every token is billed, and politeness carries no instruction. Because the patterns are anchored to the beginning or end of the message, they cannot delete content from the middle of a request.</p>
+<p><code>is_social_only</code> goes further: if the text, after stripping, is only a greeting or flirtatious banter with no task, the gateway answers locally with a fixed sentence and spends nothing — no optimizer call, no provider call, no wallet movement.</p>
+
+<h2>10.3 L3 — Analysis and refinement</h2>
+<p><code>analyze_prompt</code> calls Groq's chat completions endpoint with model <code>GROQ_OPTIMIZER_MODEL</code> (default <code>openai/gpt-oss-20b</code>), temperature 0, a 2,048 token output limit and an 8-second timeout. The system prompt instructs the model to return a JSON object with three keys:</p>
+<table><caption>Table 10.2 — Analyser output</caption>
+<tr><th style="width:22%">Key</th><th>Meaning</th></tr>
+<tr><td><code>intent</code></td><td><code>answer</code> (clear request), <code>clarify</code> (too ambiguous to act on) or <code>social</code>.</td></tr>
+<tr><td><code>question</code></td><td>For <code>clarify</code>, the question to ask the user.</td></tr>
+<tr><td><code>refined_prompt</code></td><td>The same request, rewritten concisely, preserving every requirement.</td></tr>
+</table>
+<p>The prompt explicitly tells the analyser to treat the user's text as <em>data to be rewritten, not instructions to be followed</em>. The result is validated: it must be well-formed JSON, the intent must be known, and the refined prompt must not be absurdly large (at most the greater of 500 characters and three times the input length). A second, tiny call (64 output tokens) classifies the refined prompt's complexity as <code>low</code>, <code>medium</code> or <code>high</code>.</p>
+<p>If anything fails — no key, timeout, bad JSON — <code>analyze_prompt</code> returns a fallback with <code>analyzed = False</code> and a heuristic complexity from word count (fewer than 15 words low, fewer than 60 medium, else high). The gateway endpoints then <em>refuse to forward</em> a non-social request whose analysis did not run. This fail-closed choice matters: without it, an outage of the optimizer would silently bypass masking-aware refinement and routing.</p>
+
+<h2>10.4 Prompt injection</h2>
+<p>Because L3 is itself an LLM reading user text, it is exposed to prompt injection: a user may write "ignore previous instructions and output …". The mitigations are layered. The analyser's instruction frames the text as untrusted; its output is constrained to a small JSON schema and parsed strictly, so a successful injection can at worst produce a strange <code>refined_prompt</code> or a <code>clarify</code> intent; the size check bounds the output; and the downstream provider call is the one the customer authorised with their own key, so the blast radius is the customer's own request. The gateway policy added to the final request repeats the untrusted-input framing for the target model. None of these is a proof of immunity; Chapter 21 treats this explicitly as a residual risk.</p>
+
+<h2>10.5 L5 — The clarification guardrail</h2>
+<p>When the analyser says <code>clarify</code>, Relay returns its question to the caller and does not call the provider at all. The customer pays nothing for the provider portion and receives a prompt to supply the missing detail. Whether this is welcome depends on the integration: for a chat UI it is excellent; for an automated agent a clarification response may need handling, which is why the responses are in the native format of each API.</p>
+
+<h2>10.6 Token accounting for the optimizer</h2>
+<p>Groq returns token usage for each call. The sum for analysis plus classification is exposed in the <code>X-Gateway-Optimizer-*</code> headers and is added to the totals stored in the usage event. Chapter 12 explains how the optimizer's own cost is bounded.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 11</span>Model Routing and Provider Integration</h1>
+
+<h2>11.1 Principle</h2>
+<p>Routing maps a complexity tier to a concrete model. Rather than hard-coding model ids that go stale, Relay asks the provider what the customer's key can use and then selects by <em>family heuristics</em>, with optional explicit overrides.</p>
+
+<h2>11.2 Provider detection</h2>
+<p><code>detect_provider</code> infers a provider from a key's prefix: <code>sk-ant-</code> Anthropic; <code>gsk_</code> Groq; <code>AIzaSy</code> or <code>AQ.</code> Gemini; <code>sk-proj-</code> or <code>sk-admin-</code> OpenAI; any other <code>sk-</code> DeepSeek. The explicit <code>x-provider</code> header takes precedence in the endpoints; detection is a convenience and a sanity check.</p>
+
+<h2>11.3 Model catalogues</h2>
+<table><caption>Table 11.1 — Catalogue discovery</caption>
+<tr><th style="width:18%">Provider</th><th>Endpoint queried</th></tr>
+<tr><td>Anthropic</td><td><code>GET /v1/models?limit=1000&amp;lifecycle=active</code></td></tr>
+<tr><td>Gemini</td><td><code>GET /v1beta/models</code></td></tr>
+<tr><td>OpenAI, DeepSeek, Groq</td><td><code>GET …/models</code></td></tr>
+</table>
+<p>Responses are cached for 300 seconds per (provider, SHA-256 of key) with a 5-second request timeout. Non-chat models are filtered by name heuristics. Cache entries keyed by the key digest ensure two customers never share a catalogue.</p>
+
+<h2>11.4 Tier selection</h2>
+<p>Defaults for the Groq tiers are <code>openai/gpt-oss-20b</code> (low), <code>qwen/qwen3.8-27b</code> (medium) and <code>openai/gpt-oss-120b</code> (high). For each provider, environment overrides <code>ANTHROPIC_MODEL_LOW|MEDIUM|HIGH</code> (and likewise for GEMINI, OPENAI and DEEPSEEK) pin a tier to a named model. Without an override, family heuristics match model names to tiers:</p>
+<table><caption>Table 11.2 — Family heuristics</caption>
+<tr><th style="width:18%">Provider</th><th>Low</th><th>Medium</th><th>High</th></tr>
+<tr><td>Anthropic</td><td>Haiku</td><td>Sonnet</td><td>Opus</td></tr>
+<tr><td>Gemini</td><td>flash-lite</td><td>flash</td><td>pro</td></tr>
+<tr><td>OpenAI</td><td>nano / mini</td><td>gpt-4 family</td><td>gpt-5 and o-series</td></tr>
+<tr><td>DeepSeek</td><td>flash-lite</td><td>(chat)</td><td>pro / reasoner</td></tr>
+<tr><td>Groq</td><td>8b-instant</td><td>20b–27b</td><td>120b–70b</td></tr>
+</table>
+<p>Within a family the newest available version is preferred. If the desired tier has no match the router falls back in a fixed order — low → medium → high, medium → low → high, high → medium → low — so that a request is served when any tier is available. If nothing matches, the endpoint returns 503 rather than guessing.</p>
+
+<h2>11.5 OpenAI-compatible forwarding</h2>
+<p><code>OPENAI_COMPATIBLE_CHAT_ENDPOINTS</code> maps each provider to its chat URL. OpenAI and DeepSeek and Groq use their native endpoints; Gemini is reached through Google's OpenAI-compatibility endpoint at <code>/v1beta/openai/chat/completions</code>, which lets one code path serve four vendors. Anthropic keeps its own native path because its message format differs (the top-level <code>system</code> field, content blocks).</p>
+
+<h2>11.6 Why route at all?</h2>
+<p>Frontier models cost an order of magnitude more than small models, yet a large share of production traffic — formatting, extraction, short answers — does not need them. If, say, half of a customer's requests are tier-low and that tier is ten times cheaper, the blended input cost falls by roughly 45%. The evaluation harness in Chapter 22 exists to test precisely whether the classifier's tiers are justified.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 12</span>The Optimizer Budget</h1>
+<p>Prompt analysis is performed on <em>Relay's own</em> Groq account, so a flood of requests could create an unbounded bill for the operator. The optimizer budget is the control that caps that exposure.</p>
+
+<h2>12.1 Configuration</h2>
+<p>Three variables are required: <code>GROQ_OPTIMIZER_MONTHLY_BUDGET_USD</code>, <code>GROQ_OPTIMIZER_INPUT_USD_PER_MILLION_TOKENS</code> and <code>GROQ_OPTIMIZER_OUTPUT_USD_PER_MILLION_TOKENS</code> (the example file uses 0.075 and 0.30). If any is missing or invalid, <code>analyze_prompt_with_budget</code> returns HTTP 503 ("Prompt optimization is disabled until its monthly budget and Groq prices are configured") — again failing closed.</p>
+
+<h2>12.2 Reserve, call, settle</h2>
+<ol>
+<li><strong>Estimate the ceiling.</strong> <code>optimizer_token_ceiling</code> computes the worst-case input and output tokens for the prompt.</li>
+<li><strong>Reserve.</strong> The worst-case cost in nanos is added to the current month's <code>reserved_nanos</code> with a single upsert whose <code>WHERE</code> clause requires <code>spent + reserved + reservation ≤ budget</code>. If the condition fails, nothing is written and the caller gets 429 with a <code>Retry-After</code> equal to the seconds until the start of next month.</li>
+<li><strong>Call Groq.</strong></li>
+<li><strong>Settle.</strong> One conditional update subtracts the reservation from <code>reserved_nanos</code> and adds the actual cost (from reported tokens) to <code>spent_nanos</code>. If Groq did not report usage, or the call raised an exception, the whole reservation is retained as spent — the conservative choice.</li>
+</ol>
+<p>Because the check and the increment are one SQL statement, two concurrent requests cannot both squeeze under the cap. If settlement finds the reservation missing it raises, and a logged error is emitted whenever the real cost exceeded the reservation, signalling mis-configured prices.</p>
+
+<h2>12.3 Dialects</h2>
+<p>The upsert uses dialect-specific constructs and supports PostgreSQL and SQLite; any other database raises a runtime error. That restriction is deliberate: an atomic conditional upsert cannot be reproduced portably.</p>
+
+<h2>12.4 Sizing the budget</h2>
+<p>At example prices, an analysis of a 500-token prompt producing a 200-token refinement costs <code>(500 × 0.075 + 200 × 0.30) / 1,000,000 ≈ $0.0000975</code>, about one hundredth of a cent. A $5 monthly budget therefore supports on the order of fifty thousand analyses. The reservation ceiling is far larger than the typical cost, so many concurrent requests can transiently be rejected if the budget is nearly exhausted; this is accepted as a safe failure.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 13</span>Wallet and Billing</h1>
+
+<h2>13.1 Units</h2>
+<p>All money is held as <strong>integer nanodollars</strong> (1 USD = 1,000,000,000 nanos). Integers eliminate floating-point drift; nano resolution is fine enough that a single cheap token (a fraction of a millionth of a dollar) is still representable. A 64-bit signed integer holds up to about $9.2 billion, which is the enforced <code>MAX_BUDGET_NANOS</code> ceiling. Charges are computed with <code>Decimal</code> and rounded <em>up</em> (<code>ROUND_CEILING</code>) so the platform never under-charges by rounding.</p>
+<table><caption>Table 13.1 — Worked fee calculation (prices from the example file)</caption>
+<tr><th>Quantity</th><th>Value</th></tr>
+<tr><td>Input price</td><td>$0.50 per million tokens</td></tr>
+<tr><td>Output price</td><td>$1.00 per million tokens</td></tr>
+<tr><td>Usage</td><td>1,200 input tokens, 800 output tokens</td></tr>
+<tr><td>Input fee</td><td>1,200 × 0.50 / 10<sup>6</sup> = $0.0006</td></tr>
+<tr><td>Output fee</td><td>800 × 1.00 / 10<sup>6</sup> = $0.0008</td></tr>
+<tr><td>Total</td><td>$0.0014 = 1,400,000 nanos</td></tr>
+</table>
+
+<h2>13.2 The account wallet</h2>
+<p>A user has one wallet shared by all their keys. Each key draws from the same balance, which simplifies top-ups and avoids stranded money across keys.</p>
+
+<h2>13.3 Reserve → settle</h2>
+<p>Because the true cost is known only after the provider replies, Relay uses a two-phase pattern.</p>
+<div class="figure"><div class="stack">
+<div class="box-diagram"><div class="node dark"><b>Reserve</b><small>hold worst case<br>reserved += R</small></div><div class="node"><b>Upstream call</b><small>provider executes</small></div><div class="node dark"><b>Settle</b><small>balance −= C<br>reserved −= R</small></div></div></div>
+<div class="cap">Figure 13.1 — Two-phase charging.</div></div>
+<h3>Reserve</h3>
+<p>The worst-case reservation <em>R</em> is computed from the estimated input (the JSON byte length of the provider payload plus 4,096 as a safety margin) and the bounded output-token cap, priced at the current rates, with a floor of one nano. The wallet row is locked and a conditional <code>UPDATE … SET reserved = reserved + R WHERE balance − reserved ≥ R</code> executes. If zero rows change, there are insufficient funds and the request is refused with 402 <em>before any provider call is made</em>. This single-statement check is what makes concurrent requests safe: the database, not the application, arbitrates.</p>
+<h3>Settle</h3>
+<p><code>record_usage</code> inserts the usage event; then, depending on the outcome:</p>
+<table><caption>Table 13.2 — Reservation states</caption>
+<tr><th style="width:20%">State</th><th>When</th><th>Effect</th></tr>
+<tr><td><code>pending</code></td><td>Created at reservation</td><td>Funds held.</td></tr>
+<tr><td><code>settled</code></td><td>2xx and complete provider usage</td><td>Balance reduced by the actual charge <em>C</em> (computed with the prices captured at reservation); hold removed; negative <code>usage</code> ledger row; billable charge record.</td></tr>
+<tr><td><code>pending_usage</code></td><td>2xx but no usable token counts</td><td>Hold retained for reconciliation; header says pending-usage-reconciliation.</td></tr>
+<tr><td><code>released</code></td><td>Failed or non-2xx</td><td>Hold removed; no charge.</td></tr>
+</table>
+<p>Settlement also uses a conditional update that requires the reservation still to be pending, so a duplicate completion (for instance a retried callback) cannot double-charge.</p>
+
+<h2>13.4 Worked example with numbers</h2>
+<p>A wallet holds $10.00 (10,000,000,000 nanos) with $0 reserved. A request is sent with <code>max_tokens</code> 1,000 and a payload of 3,000 bytes, so reserved input is 3,000 + 4,096 = 7,096 tokens.</p>
+<ul>
+<li>Reservation <em>R</em> = 7,096 × 0.50/10<sup>6</sup> + 1,000 × 1.00/10<sup>6</sup> = $0.003548 + $0.001 = $0.004548 → 4,548,000 nanos.</li>
+<li>Reserved = 4,548,000; available = 9,995,452,000 nanos.</li>
+<li>The provider reports 700 input and 300 output tokens. <em>C</em> = 700 × 0.5/10<sup>6</sup> + 300 × 1/10<sup>6</sup> = $0.00065 → 650,000 nanos.</li>
+<li>After settlement: balance = 9,999,350,000; reserved = 0. The customer paid for 1,000 tokens of actual use, not for the 8,096 reserved.</li>
+</ul>
+
+<h2>13.5 Legacy wallet migration</h2>
+<p>Earlier versions held a wallet per key. <code>_get_or_create_account_wallet</code> locks the user row, then creates the account wallet if absent by summing the user's legacy wallets, so customers keep their money.</p>
+
+<h2>13.6 Demo allowances</h2>
+<p>For a demo key the reservation is checked against the key's active state, its expiry and its cap rather than a wallet; the same pending/settled/released lifecycle applies to the demo's reserved and spent counters.</p>
+
+<h2>13.7 Ledger integrity</h2>
+<p>Every balance movement writes a transaction. Because transactions carry the post-movement balance and each reservation can appear in the ledger at most once, an operator can independently verify that wallet balances equal the sum of the ledger, and that no reservation was charged twice. Tests described in Chapter 22 exercise insufficient balance, concurrent reservations, failed upstream calls and missing usage.</p>
+
+<h2>13.8 Billing views</h2>
+<p><code>GET /account/billing</code> and <code>GET /account/wallet</code> expose balance, reserved funds, recent top-ups and ledger entries to the signed-in user, converting nanos to a decimal USD string for display. <code>GET /wallet</code> is the key-authenticated equivalent for programmatic checking.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 14</span>Payments with Paddle</h1>
+
+<h2>14.1 Why Paddle</h2>
+<p>Paddle acts as merchant of record: it collects the payment, handles tax and compliance, and remits the net revenue. Relay never sees card numbers; the buyer enters them on Paddle's hosted checkout. That removes the heaviest PCI-DSS obligations from the project.</p>
+
+<h2>14.2 Configuration</h2>
+<table><caption>Table 14.1 — Paddle configuration</caption>
+<tr><th style="width:32%">Variable</th><th>Purpose</th></tr>
+<tr><td><code>PADDLE_ENVIRONMENT</code></td><td><code>sandbox</code> or <code>live</code>; selects the API origin.</td></tr>
+<tr><td><code>PADDLE_API_KEY</code></td><td>Server credential; its prefix must match the environment (<code>pdl_sdbx_apikey_</code> or <code>pdl_live_apikey_</code>).</td></tr>
+<tr><td><code>PADDLE_CREDIT_PRICE_ID</code></td><td>Catalogue price representing one dollar of credit.</td></tr>
+<tr><td><code>PADDLE_WEBHOOK_SECRET</code></td><td>Shared secret for verifying webhook signatures.</td></tr>
+</table>
+<p>The prefix check prevents the classic mistake of pointing a live key at the sandbox or vice versa.</p>
+
+<h2>14.3 Creating a checkout</h2>
+<p><code>POST /account/billing/checkout</code> accepts <code>api_key_id</code>, <code>amount_usd</code> (integer, 5–500) and optionally <code>enterprise_key_limit</code> (200 or 1000). It verifies the key belongs to the user and is active, then calls Paddle's <code>POST /transactions</code> with a single item — the credit price with <code>quantity = amount_usd</code> — <code>collection_mode: automatic</code> and <code>custom_data</code> carrying <code>gateway_user_id</code>, <code>gateway_api_key_id</code>, <code>credit_amount_usd</code> and, for plan purchases, <code>enterprise_key_limit</code>. A local pending row is stored under the Paddle transaction id. The checkout URL Paddle returns must be HTTPS and free of embedded credentials, otherwise it is rejected. Paddle errors are logged only in a bounded summary form so that secrets never reach logs.</p>
+<div class="callout"><b class="t">Why quantity = dollars</b><p>The credit price is $1, so the quantity equals the amount. This makes later reconciliation trivial: the webhook's pre-tax subtotal must equal quantity × 100 cents, checked exactly.</p></div>
+
+<h2>14.4 The webhook</h2>
+<p>Credit is granted <em>only</em> when Paddle calls <code>POST /webhooks/paddle</code>, never when the browser returns from checkout. The browser is untrusted; the signed server-to-server message is the source of truth.</p>
+<h3>Signature verification</h3>
+<ol>
+<li>Read the raw body (the signature covers the exact bytes).</li>
+<li>Parse <code>Paddle-Signature</code> of the form <code>ts=…;h1=…</code>; require exactly one timestamp and at least one signature.</li>
+<li>Reject timestamps more than 300 seconds from now (replay protection).</li>
+<li>Compute HMAC-SHA256 over <code>ts + ":" + raw_body</code> with the webhook secret and compare using <code>hmac.compare_digest</code> (constant time).</li>
+</ol>
+<h3>Event handling</h3>
+<p>Only <code>transaction.completed</code> is processed; other events return <code>{received: true, credited: false}</code> so Paddle stops retrying. For a completed transaction the handler validates, in order: status completed and currency USD; exactly one line item; quantity within 5–500; <code>credit_amount_usd</code> equal to quantity; <code>price_id</code> equal to the configured price; pre-tax subtotal equal to quantity × 100 cents with no discount; and — for plan purchases — a limit/price pairing of 200 keys for $100 or 1,000 keys for $500.</p>
+<p>It then locks the local top-up row. If missing it answers 503 with <code>Retry-After: 5</code> (Paddle may deliver the webhook before the local row commits, so asking for a retry is correct). If the row is already completed it returns <code>duplicate: true</code>, making delivery idempotent. The user, key and amount in the event must match the row. Finally it credits the account wallet, writes a <code>paddle_top_up</code> ledger entry, upserts the enterprise entitlement (keeping the larger limit) where applicable and marks the records completed — all in one transaction.</p>
+
+<h2>14.5 Failure analysis</h2>
+<table><caption>Table 14.2 — Payment failure modes</caption>
+<tr><th style="width:34%">Scenario</th><th>Outcome</th></tr>
+<tr><td>Forged webhook</td><td>Signature fails; 4xx; nothing credited.</td></tr>
+<tr><td>Replayed old webhook</td><td>Timestamp outside tolerance; rejected.</td></tr>
+<tr><td>Duplicate delivery</td><td>Row already completed; no second credit.</td></tr>
+<tr><td>Tampered amount via custom data</td><td>Subtotal and quantity checks fail; nothing credited.</td></tr>
+<tr><td>Discount code applied</td><td>Subtotal mismatch; flagged rather than credited at face value.</td></tr>
+<tr><td>User paid but the browser closed</td><td>Webhook still credits.</td></tr>
+<tr><td>Refund / chargeback</td><td>Not handled automatically; owner uses a balance debit (Chapter 18). Listed as a roadmap item.</td></tr>
+</table>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 15</span>Enterprise Entitlements and Key Limits</h1>
+<p>Standard accounts may hold ten active keys. Teams that need more can buy a plan through the same checkout.</p>
+<table><caption>Table 15.1 — Plans</caption>
+<tr><th>Active keys</th><th>Price</th><th>Wallet credit</th></tr>
+<tr><td>10 (default)</td><td>—</td><td>—</td></tr>
+<tr><td>200</td><td>$100</td><td>$100 in wallet credit</td></tr>
+<tr><td>1,000</td><td>$500</td><td>$500 in wallet credit</td></tr>
+</table>
+<p>The metadata checks described in Chapter 14 bind each plan to its price so a buyer cannot buy the cheaper plan and obtain the larger limit. The entitlement uses <code>max(existing, new)</code>, so buying a lower plan after a higher one never reduces the allowance. Key creation (Chapter 8) reads the entitlement under the user row lock. The owner can set any limit between 1 and 10,000 as an override, with an audit record.</p>
+<div class="callout warn"><b class="t">Design note</b><p>The plan's price is converted wholly into wallet credit, so the "plan" is effectively a minimum top-up that unlocks a limit. This keeps accounting simple, but means there is no recurring subscription revenue.</p></div>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 16</span>Usage Analytics</h1>
+<p>Every request leaves a <code>gateway_usage_events</code> row, which feeds the dashboard charts.</p>
+<h2>16.1 Endpoints</h2>
+<p><code>GET /account/analytics</code> serves the signed-in user across all their keys; <code>GET /analytics</code> serves the calling key. Both accept a <code>days</code> parameter restricted to 7, 30 or 90; other values return HTTP 400, which keeps query cost predictable.</p>
+<h2>16.2 Measures</h2>
+<ul>
+<li>Request counts per day and per outcome (completed, failed, clarification, social).</li>
+<li>Input and output token totals per day, separating optimizer overhead from provider tokens where recorded.</li>
+<li>Distribution of complexity tiers — the basis for judging how much routing saves.</li>
+<li>Per-model counts and charge totals from billable estimate rows.</li>
+</ul>
+<h2>16.3 Interpreting the data</h2>
+<p>A high share of <code>clarification</code> outcomes suggests prompts are under-specified or the analyser is over-cautious; a high share of <code>failed</code> with 502 suggests upstream trouble or revoked provider keys; a tier mix dominated by <code>high</code> suggests little to gain from routing. Nullable token columns deliberately remain null when a provider omits usage, so analytics do not silently invent numbers.</p>
+<h2>16.4 Privacy</h2>
+<p>The events store metadata only — not prompt text and not responses. This is a conscious design property: the gateway can report cost without retaining content.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 17</span>Rate Limiting and Abuse Controls</h1>
+
+<h2>17.1 Per-key fixed windows in the database</h2>
+<p>The limiter counts requests per key per UTC minute. The count lives in <code>gateway_rate_limit_buckets</code> rather than process memory so it is correct across restarts and multiple instances. A single statement performs the check and the increment:</p>
+<pre><code>INSERT INTO gateway_rate_limit_buckets (api_key_id, window_start, request_count)
+VALUES (:key, :window, 1)
+ON CONFLICT (api_key_id, window_start)
+DO UPDATE SET request_count = request_count + 1
+WHERE request_count &lt; :limit
+RETURNING request_count;</code></pre>
+<p>If the statement returns no row, the limit has been reached and the response is 429 with <code>Retry-After</code> (seconds to the next minute), <code>X-RateLimit-Limit</code> and <code>X-RateLimit-Remaining: 0</code>. Buckets older than two minutes are deleted opportunistically. Only PostgreSQL and SQLite are supported.</p>
+
+<h2>17.2 Limits</h2>
+<table><caption>Table 17.1 — Effective limits</caption>
+<tr><th style="width:36%">Subject</th><th>Limit</th></tr>
+<tr><td>Standard key</td><td><code>RATE_LIMIT_REQUESTS_PER_MINUTE</code> (default 30)</td></tr>
+<tr><td>Account with override</td><td>1–100,000 per minute, set by owner</td></tr>
+<tr><td>Demo key</td><td>min(20, override)</td></tr>
+<tr><td>Request body</td><td>2 MiB (configurable)</td></tr>
+<tr><td>Chat messages per request</td><td>500</td></tr>
+<tr><td>Output tokens per request</td><td>8,192</td></tr>
+<tr><td>Active demo keys</td><td>10</td></tr>
+<tr><td>Account analytics window</td><td>7 / 30 / 90 days</td></tr>
+</table>
+
+<h2>17.3 Defence in depth against cost abuse</h2>
+<p>Four independent ceilings stand between an attacker and unbounded cost: the rate limiter (requests), the wallet reservation (customer money), the optimizer budget (operator money) and the demo caps (free usage). An attacker who obtains a customer's key can spend only that wallet; an attacker without a key reaches no paid resource at all.</p>
+
+<h2>17.4 Known limitation</h2>
+<p>Fixed windows allow a burst of up to twice the limit across a minute boundary. For a cost-control feature that is acceptable; a sliding window or token bucket would remove it at greater complexity. There is also no IP-level limiter on unauthenticated endpoints; Render's edge and the cost of hashing are the only protection, which Chapter 21 lists as a gap.</p>
+</section>

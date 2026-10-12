@@ -1,0 +1,93 @@
+<section class="part"><h1>Appendices</h1><p>Generated reference material extracted directly from the repository.</p></section>
+
+<section class="chapter"><h1><span class="num">Appendix A</span>Database Schema</h1>
+<p>Generated from <code>models.py</code> by static analysis.</p>
+@@SCHEMA@@
+</section>
+
+<section class="chapter"><h1><span class="num">Appendix B</span>Route Catalogue</h1>
+<p>All @@NROUTES@@ HTTP routes registered in <code>main.py</code>.</p>
+@@ROUTES@@
+</section>
+
+<section class="chapter"><h1><span class="num">Appendix C</span>Environment Variables</h1>
+<p>The @@NENVS@@ variables read by the code. Values are never listed.</p>
+@@ENV@@
+</section>
+
+<section class="chapter"><h1><span class="num">Appendix D</span>Test Catalogue</h1>
+<p>All @@NTESTS@@ test functions.</p>
+@@TESTS@@
+</section>
+
+<section class="chapter"><h1><span class="num">Appendix E</span>HTTP Status Reference</h1>
+<table><caption>Table E.1 — Status codes used by Relay</caption>
+<tr><th style="width:8%">Code</th><th style="width:22%">Name</th><th>Typical causes</th></tr>
+<tr><td>200</td><td>OK</td><td>Successful request; also clarification and social replies.</td></tr>
+<tr><td>204</td><td>No Content</td><td>Key revoked.</td></tr>
+<tr><td>400</td><td>Bad Request</td><td>Invalid JSON, missing fields, bad parameter combination, unsupported <code>days</code>.</td></tr>
+<tr><td>401</td><td>Unauthorized</td><td>Bad or missing Relay key or Firebase token.</td></tr>
+<tr><td>402</td><td>Payment Required</td><td>Insufficient wallet balance.</td></tr>
+<tr><td>403</td><td>Forbidden</td><td>Unverified email, suspended account, non-owner on owner route, expired or disallowed demo key.</td></tr>
+<tr><td>404</td><td>Not Found</td><td>Unknown user, key or resource.</td></tr>
+<tr><td>409</td><td>Conflict</td><td>Key limit reached; revoking a key with pending money.</td></tr>
+<tr><td>413</td><td>Payload Too Large</td><td>Body exceeds limit.</td></tr>
+<tr><td>422</td><td>Unprocessable Entity</td><td>Request model validation failure.</td></tr>
+<tr><td>429</td><td>Too Many Requests</td><td>Rate limit; optimizer budget; demo allowance.</td></tr>
+<tr><td>500</td><td>Internal Server Error</td><td>Gateway misconfiguration.</td></tr>
+<tr><td>502</td><td>Bad Gateway</td><td>Upstream failure.</td></tr>
+<tr><td>503</td><td>Service Unavailable</td><td>Analysis unavailable; no routable model; identity service down; webhook row not yet present.</td></tr>
+</table></section>
+
+<section class="chapter"><h1><span class="num">Appendix F</span>Glossary</h1>
+<table><caption>Table F.1 — Terms</caption>
+<tr><th style="width:24%">Term</th><th>Definition</th></tr>
+<tr><td>BYOK</td><td>Bring your own key: the customer supplies their own provider API key.</td></tr>
+<tr><td>Nano / nanodollar</td><td>One billionth of a US dollar, the unit of all stored money.</td></tr>
+<tr><td>Reservation</td><td>A hold on wallet funds for the worst-case cost of an in-flight request.</td></tr>
+<tr><td>Settlement</td><td>Replacing a reservation with the actual charge.</td></tr>
+<tr><td>Tier</td><td>Complexity class (low, medium, high) used to choose a model.</td></tr>
+<tr><td>Optimizer</td><td>The Groq-hosted LLM that analyses and refines prompts.</td></tr>
+<tr><td>Fail closed</td><td>Refusing to proceed when a safety or cost control cannot run.</td></tr>
+<tr><td>Merchant of record</td><td>The seller of record who handles payment and tax; Paddle.</td></tr>
+<tr><td>Webhook</td><td>A server-to-server HTTP callback signalling an event.</td></tr>
+<tr><td>Idempotent</td><td>Safe to repeat without changing the result after the first time.</td></tr>
+<tr><td>HMAC</td><td>Keyed hash used to authenticate a message.</td></tr>
+<tr><td>BOLA / IDOR</td><td>Accessing another user's object by guessing its id.</td></tr>
+<tr><td>SSE</td><td>Server-sent events; the streaming format of chat responses.</td></tr>
+<tr><td>Entitlement</td><td>A purchased permission, here the active-key limit.</td></tr>
+</table></section>
+
+<section class="chapter"><h1><span class="num">Appendix G</span>Worked Examples</h1>
+<h2>G.1 Creating a key</h2>
+<pre><code>curl -X POST https://relay-gateway.onrender.com/account/keys \
+  -H "Authorization: Bearer &lt;firebase-id-token&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"label":"my-app"}'</code></pre>
+<h2>G.2 OpenAI-compatible request</h2>
+<pre><code>curl https://relay-gateway.onrender.com/v1/chat/completions \
+  -H "x-api-key: gw_..." \
+  -H "x-provider: openai" \
+  -H "x-provider-api-key: sk-..." \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Summarise the benefits of unit tests."}]}'</code></pre>
+<h2>G.3 Anthropic-style request</h2>
+<pre><code>curl https://relay-gateway.onrender.com/v1/messages \
+  -H "x-api-key: gw_..." \
+  -H "x-provider: anthropic" \
+  -H "x-provider-api-key: sk-ant-..." \
+  -H "Content-Type: application/json" \
+  -d '{"max_tokens":512,"messages":[{"role":"user","content":"Explain HMAC briefly."}]}'</code></pre>
+<h2>G.4 Checking the wallet</h2>
+<pre><code>curl https://relay-gateway.onrender.com/wallet -H "x-api-key: gw_..."</code></pre>
+<h2>G.5 Rate-limited response</h2>
+<pre><code>HTTP/1.1 429 Too Many Requests
+Retry-After: 23
+X-RateLimit-Limit: 30
+X-RateLimit-Remaining: 0</code></pre>
+<p>The examples use placeholders; real keys must never be committed to source control or pasted into tickets.</p></section>
+
+<section class="chapter"><h1><span class="num">Appendix H</span>Source Code Listings</h1>
+<p>Complete, line-numbered listings of the @@NFILES@@ principal source files (@@SRCLINES@@ lines). Tests and style sheets are omitted.</p>
+@@SOURCE@@
+</section>

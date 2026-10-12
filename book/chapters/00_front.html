@@ -1,0 +1,30 @@
+<section class="titlepage">
+<h1>The Relay Project Book</h1>
+<p>A complete account of the design, implementation, security and economics<br>of the Relay AI gateway</p>
+<p style="margin-top:30mm;font-size:10pt">Repository: HappyJeswani/PROMPT-OPTIMISER<br>Edition 1.0</p>
+</section>
+
+<section class="frontmatter" style="break-before:page">
+<h1>About This Book</h1>
+<p>This book documents one software system in unusual depth. Relay is an AI gateway: a service that sits between an application and one or more large-language-model (LLM) providers, cleans and improves the prompts that pass through it, routes each request to a suitably sized model, meters the usage, and bills it against a prepaid wallet. Around that core sit a customer dashboard, a payment integration, an owner (operator) console, a test suite and a deployment recipe.</p>
+<p>The aim of the book is to let a reader who has never seen the repository understand what the system does, why it is built the way it is, how each part works, where it is strong and where it is weak. It is written in the manner of a technical research report: every chapter states a question, describes the mechanism that answers it, shows the relevant code paths and data, and then reflects on trade-offs and risks.</p>
+<h2>How the book is organised</h2>
+<table>
+<tr><th style="width:22%">Part</th><th>Contents</th></tr>
+<tr><td>I. Foundations</td><td>Why Relay exists, the conceptual background, the requirements, the personas and the high-level architecture.</td></tr>
+<tr><td>II. The Backend</td><td>The data model, identity, API keys, the request lifecycle, the prompt pipeline, model routing, the optimizer budget, the wallet, payments, enterprise entitlements, analytics and rate limiting.</td></tr>
+<tr><td>III. Operations and Product</td><td>The owner console, feedback, the Next.js frontend and the page-by-page user experience.</td></tr>
+<tr><td>IV. Assurance</td><td>A security analysis and threat model, testing and evaluation, deployment, performance, limitations, ethics and a launch checklist.</td></tr>
+<tr><td>Appendices</td><td>A generated database schema reference, API route reference, environment-variable reference, test catalogue, error-code table, glossary, worked examples and complete annotated source listings.</td></tr>
+</table>
+<h2>Conventions and sources of truth</h2>
+<p>Everything in this book is derived from the project source tree. Where a statement describes behaviour, it was taken from the code; where the code is silent, the book says so rather than guess. Monetary amounts are in US dollars. Internally the system counts money in <em>nanos</em> (one nano is 10<sup>-9</sup> USD), a convention explained in the wallet chapters. Function and table names appear in <code>monospace</code>.</p>
+<div class="callout warn"><b class="t">A note on secrets</b><p>The repository contains a local <code>.env</code> file holding real credentials. It was deliberately not read while preparing this book, and no secret values appear anywhere in it. Only variable <em>names</em> and documented defaults are listed.</p></div>
+<div class="callout"><b class="t">Generated material</b><p>The appendices on the schema, routes, environment variables, tests and source code are generated directly from the repository by the same script that typesets this book, so they cannot drift from the code at the time of printing: <strong>@@NROUTES@@ HTTP routes</strong>, <strong>@@NENVS@@ environment variables</strong>, <strong>@@NTESTS@@ test functions</strong> and <strong>@@SRCLINES@@ lines of source</strong> across <strong>@@NFILES@@ files</strong> are catalogued.</p></div>
+
+<h1 style="margin-top:14mm">Abstract</h1>
+<p>Applications that call LLM providers directly inherit several recurring problems: prompts contain secrets and conversational noise; every request is sent to the most expensive model regardless of difficulty; keys are scattered across codebases; spending is hard to cap; and operators have little visibility of who is using what. Relay is a gateway that addresses these problems in one place.</p>
+<p>A request enters Relay carrying a Relay-issued key. The key is authenticated against a hashed store, rate-limited per UTC minute, and checked against account status. The prompt then passes through five layers: secret masking, courtesy-phrase stripping, an LLM-based analysis and refinement step, complexity-tiered model routing, and an ambiguity guardrail that asks the user a clarifying question rather than forwarding an under-specified request. The refined request is sent to the selected provider model; the response, including streamed responses, is returned to the caller; and token usage is reconciled against a prepaid, account-wide wallet.</p>
+<p>The wallet follows a reserve–settle–release discipline implemented with atomic conditional updates, so concurrent requests can never overspend a balance. Top-ups are purchased through Paddle checkout and credited only when a signature-verified webhook arrives whose amount, currency, item, metadata and totals all match the locally recorded pending purchase. One-time enterprise purchases raise the number of keys an account may hold. An owner console, gated by an email allowlist on top of verified Firebase identities, offers user search, suspension, balance adjustment with mandatory reasons, per-account rate limits, demo keys, payment and activity views, feedback triage and an append-only audit log.</p>
+<p>The backend is a FastAPI application backed by SQLAlchemy (SQLite locally, PostgreSQL in production); the frontend is a Next.js 16 and React 19 application. A suite of 131 automated tests covers the gateway, the pipeline, the owner module, the evaluation harness and the database layer. This book describes each component, analyses the security posture and the failure modes, and records the work still required before charging real customers.</p>
+</section>

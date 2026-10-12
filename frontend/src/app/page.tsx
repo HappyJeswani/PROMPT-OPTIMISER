@@ -5,14 +5,14 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import "./landing.css";
 
 const MODELS = ["OpenAI model", "Anthropic model", "Gemini model", "DeepSeek model", "Groq model"];
-const BARS = [30, 45, 38, 62, 50, 78, 58, 90, 70, 100, 76, 88];
-
 type Row = { id: number; model: string; ms: number; cost: string };
 
 const TABS = [
-  { id: "analytics", title: "See everything", text: "Request analytics" },
-  { id: "keys", title: "Control access", text: "Create and revoke keys" },
-  { id: "billing", title: "Track usage", text: "Relay usage and wallet balance" },
+  { id: "routing", title: "Automatic model routing", text: "Match model to task" },
+  { id: "optimize", title: "Prompt optimization", text: "Refine, keep intent" },
+  { id: "masking", title: "PII & secret masking", text: "Redact before forwarding" },
+  { id: "fluff", title: "Fluff removal", text: "Trim courtesy phrases" },
+  { id: "ambiguity", title: "Ambiguity guardrail", text: "Ask for a clear target" },
 ] as const;
 
 function Reveal({ children }: { children: ReactNode }) {
@@ -64,7 +64,7 @@ export default function LandingPage() {
   const page = useRef<HTMLElement>(null);
   const [rows, setRows] = useState<Row[]>([]);
   const [total, setTotal] = useState(0);
-  const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("analytics");
+  const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("routing");
 
   useEffect(() => {
     let id = 0;
@@ -158,9 +158,9 @@ export default function LandingPage() {
         <section className="lp-section" id="features">
           <Reveal>
             <div className="lp-head">
-              <div className="eyebrow">THE DASHBOARD</div>
-              <h2>Pick a feature, try it</h2>
-              <p>Everything you need, nothing you don&apos;t.</p>
+              <div className="eyebrow">THE GATEWAY</div>
+              <h2>What Relay does for every request</h2>
+              <p>One endpoint in front of your models, so every request is routed and cleaned up automatically.</p>
             </div>
             <div className="lp-tabs">
               <div className="lp-tablist" role="tablist">
@@ -171,31 +171,55 @@ export default function LandingPage() {
                 ))}
               </div>
               <div className="lp-panel" key={tab} role="tabpanel">
-                {tab === "analytics" && (
+                {tab === "routing" && (
                   <>
-                    <strong>Sample requests · illustrative only</strong>
-                    <div className="lp-bars">{BARS.map((h, i) => <i key={i} style={{ height: `${h}%`, animationDelay: `${i * 40}ms` }} />)}</div>
+                    <strong>Automatic model routing · illustrative</strong>
+                    <div className="lp-list">
+                      <div className="lp-item"><span>Simple request</span><span>→ lighter model tier</span></div>
+                      <div className="lp-item"><span>Complex request</span><span>→ more capable tier</span></div>
+                    </div>
+                    <small style={{ color: "var(--muted)" }}>Classifies request complexity and selects an available model tier, avoiding an unnecessarily powerful model for the task.</small>
                   </>
                 )}
-                {tab === "keys" && (
+                {tab === "optimize" && (
                   <>
-                    <strong>Your API keys</strong>
+                    <strong>Prompt optimization · illustrative</strong>
                     <div className="lp-list">
-                      <div className="lp-item"><span>Production</span><code>gw_a91f…</code><span className="lp-tag">Sample</span></div>
-                      <div className="lp-item"><span>Staging</span><code>gw_47cd…</code><span className="lp-tag">Sample</span></div>
-                      <div className="lp-item"><span>Old test key</span><code>gw_02be…</code><span className="lp-tag off">Sample</span></div>
+                      <div className="lp-item"><span>Before</span><span>Rambling, loosely worded request</span></div>
+                      <div className="lp-item"><span>After</span><span>Clear, refined request</span></div>
                     </div>
+                    <small style={{ color: "var(--muted)" }}>Cleans up and refines the request while aiming to preserve its intent and constraints.</small>
                   </>
                 )}
-                {tab === "billing" && (
+                {tab === "masking" && (
                   <>
-                    <strong>Wallet balance</strong>
-                    <div className="lp-balance">$24.80</div>
-                    <small style={{ color: "var(--muted)" }}>Illustrative sample only. Relay usage is estimated from configured rates; provider charges are separate.</small>
+                    <strong>PII &amp; secret masking · illustrative</strong>
                     <div className="lp-list">
-                      <div className="lp-item"><span>Sample request A</span><span>−$0.0042</span></div>
-                      <div className="lp-item"><span>Sample request B</span><span>−$0.0061</span></div>
+                      <div className="lp-item"><span>Email</span><code>[REDACTED]</code><span className="lp-tag">Masked</span></div>
+                      <div className="lp-item"><span>Phone number</span><code>[REDACTED]</code><span className="lp-tag">Masked</span></div>
+                      <div className="lp-item"><span>API token</span><code>[REDACTED]</code><span className="lp-tag">Masked</span></div>
                     </div>
+                    <small style={{ color: "var(--muted)" }}>Redacts detected emails, phone numbers and common API tokens before forwarding. Pattern-based, not comprehensive protection for every kind of personal data.</small>
+                  </>
+                )}
+                {tab === "fluff" && (
+                  <>
+                    <strong>Conversational fluff removal · illustrative</strong>
+                    <div className="lp-list">
+                      <div className="lp-item"><span>Before</span><span>&quot;Please summarize this, thanks!&quot;</span></div>
+                      <div className="lp-item"><span>After</span><span>&quot;Summarize this&quot;</span></div>
+                    </div>
+                    <small style={{ color: "var(--muted)" }}>Trims certain courtesy phrases, such as &ldquo;please&rdquo; or &ldquo;thanks&rdquo;, from prompt boundaries.</small>
+                  </>
+                )}
+                {tab === "ambiguity" && (
+                  <>
+                    <strong>Ambiguity guardrail · illustrative</strong>
+                    <div className="lp-list">
+                      <div className="lp-item"><span>Request</span><span>&quot;Fix this&quot;</span></div>
+                      <div className="lp-item"><span>Relay</span><span>Which file should I fix?</span></div>
+                    </div>
+                    <small style={{ color: "var(--muted)" }}>Catches certain vague coding requests, like &ldquo;fix this&rdquo; with no filename, and asks for a clearer target.</small>
                   </>
                 )}
               </div>

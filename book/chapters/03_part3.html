@@ -1,0 +1,93 @@
+<section class="part"><h1>Part III<br>Operations and Product</h1><p>The owner console, customer feedback and the web application that customers actually see.</p></section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 18</span>The Owner Console</h1>
+<p>A gateway that handles money needs an operator's cockpit. The owner console, implemented in <code>owner.py</code> and the <code>/owner/*</code> routes, lets the operator observe the business, assist customers and intervene safely.</p>
+
+<h2>18.1 Access control</h2>
+<p>Every owner route depends on <code>verify_owner</code>: a verified Firebase identity whose email is listed in <code>OWNER_EMAILS</code>. An empty list disables the console. The frontend hides the console from non-owners, but the server is the enforcement point.</p>
+
+<h2>18.2 Capabilities</h2>
+<table><caption>Table 18.1 — Owner functions</caption>
+<tr><th style="width:24%">Area</th><th style="width:32%">Endpoint(s)</th><th>Behaviour</th></tr>
+<tr><td>Overview</td><td><code>GET /owner/overview</code></td><td>Platform totals and a time series (default 14 days): accounts, requests, revenue, usage, with a model breakdown.</td></tr>
+<tr><td>User directory</td><td><code>GET /owner/users</code>, <code>/owner/users/{id}</code></td><td>Search and page through users; detail view with keys, wallet, entitlement, status, notes and recent events.</td></tr>
+<tr><td>CSV export</td><td><code>GET /owner/users.csv</code></td><td>Download of the directory; cell values pass through a guard function (<code>_csv_cell</code>) intended to neutralise spreadsheet formula injection.</td></tr>
+<tr><td>Suspension</td><td><code>POST /owner/users/{id}/suspension</code></td><td>Suspend or restore, with a reason up to 500 characters. Suspended accounts are refused on both the account and gateway paths.</td></tr>
+<tr><td>Notes</td><td><code>POST …/notes</code></td><td>Private notes up to 4,000 characters, never shown to the customer.</td></tr>
+<tr><td>Balance</td><td><code>POST …/balance</code></td><td>Credit or debit up to $10,000 with a mandatory reason of 3–500 characters; writes a ledger entry.</td></tr>
+<tr><td>Key limit</td><td><code>POST …/key-limit</code></td><td>Set 1–10,000.</td></tr>
+<tr><td>Key state</td><td><code>POST …/keys/{key_id}</code></td><td>Disable or enable a specific key.</td></tr>
+<tr><td>Rate limit</td><td><code>POST …/rate-limit</code></td><td>Set 1–100,000 requests per minute or clear the override.</td></tr>
+<tr><td>Payments</td><td><code>GET /owner/payments</code></td><td>Paddle top-ups and plan purchases.</td></tr>
+<tr><td>Activity</td><td><code>GET /owner/activity</code></td><td>Recent usage events across accounts.</td></tr>
+<tr><td>Feedback</td><td><code>GET /owner/feedback</code>, <code>POST /owner/feedback/{id}</code></td><td>Read and resolve customer messages.</td></tr>
+<tr><td>Audit</td><td><code>GET /owner/audit</code></td><td>Chronological list of owner actions.</td></tr>
+<tr><td>Demo keys</td><td><code>GET/POST /owner/demo-keys</code>, <code>POST …/{id}/revoke</code></td><td>Issue, list and revoke time- and spend-limited demo keys.</td></tr>
+</table>
+
+<h2>18.3 The audit log</h2>
+<p><code>record_audit</code> is called by each mutating operation. It writes actor email, action name, target user and a short details string describing what changed and why (for example an amount and reason). Entries are append-only through the application: no route edits or deletes them. This provides accountability — including the owner's own actions — which matters for any later dispute about a credit, debit or suspension.</p>
+
+<h2>18.4 Operational errors</h2>
+<p>Business-rule violations raise <code>OwnerActionError</code>, which the routes translate into 4xx responses with a plain-language message (for example an out-of-range limit or a debit that would take the wallet below zero).</p>
+
+<h2>18.5 Demo keys in practice</h2>
+<p>A demo key lets the owner show Relay to a prospect without issuing a free wallet. The owner supplies a label (up to 60 characters); the server creates the key with a 30-day expiry and a $5 spending allowance; at most ten may be active. The raw key is shown once. The demo can reach only the Anthropic Messages endpoint and must bring its own Anthropic key, so the allowance covers Relay's platform fee, not the provider's tokens.</p>
+
+<h2>18.6 Operating guidance</h2>
+<ul>
+<li>Resolve feedback in the console so unresolved items are the work queue.</li>
+<li>Always supply a meaningful reason when adjusting balances; the reason is the audit trail.</li>
+<li>Prefer suspension to key deletion: it is reversible and keeps history.</li>
+<li>Review the audit page after any incident.</li>
+</ul>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 19</span>Customer Feedback</h1>
+<p>Signed-in customers can send feedback from the dashboard. <code>POST /account/feedback</code> accepts a category (<code>bug</code>, <code>idea</code>, <code>billing</code> or <code>other</code>) and a message of 10–4,000 characters. The model rejects unknown fields, so the endpoint cannot be used to smuggle extra data. The row is linked to the user and shown to the owner with the account's email, category and time. The resolved flag lives in a separate table so that triage is invisible to customers.</p>
+<p>The billing category is especially useful: it creates a channel for refund and payment-issue requests while the project lacks an automated refund workflow. Chapter 26 recommends pairing the form with a published support email.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 20</span>The Web Application</h1>
+<p>The frontend is a Next.js 16 application written in TypeScript with React 19 and plain CSS (<code>globals.css</code>, about 1,900 lines, and <code>landing.css</code>, about 500). It is deployed to Vercel and talks to the backend over HTTPS.</p>
+
+<h2>20.1 Page map</h2>
+<table><caption>Table 20.1 — Routes of the web application</caption>
+<tr><th style="width:26%">Path</th><th>Purpose</th></tr>
+<tr><td><code>/</code></td><td>Landing page with animated feed, feature tabs, counters and a clearly labelled <em>simulated preview</em>.</td></tr>
+<tr><td><code>/login</code></td><td>Sign in or sign up with Firebase; verification prompt.</td></tr>
+<tr><td><code>/dashboard</code></td><td>Account home: usage analytics, key management.</td></tr>
+<tr><td><code>/dashboard/billing</code></td><td>Wallet balance, top-up amount, enterprise plan options, history.</td></tr>
+<tr><td><code>/dashboard/guide</code></td><td>Integration guide with code snippets.</td></tr>
+<tr><td><code>/dashboard/feedback</code></td><td>Feedback form.</td></tr>
+<tr><td><code>/pay</code></td><td>Checkout hand-off to Paddle.</td></tr>
+<tr><td><code>/owner-login</code></td><td>Owner sign-in.</td></tr>
+<tr><td><code>/owner</code>, <code>/owner/users</code>, <code>/owner/users/[id]</code>, <code>/owner/payments</code>, <code>/owner/demo-keys</code>, <code>/owner/activity</code>, <code>/owner/feedback</code>, <code>/owner/audit</code></td><td>The console screens described in Chapter 18.</td></tr>
+</table>
+
+<h2>20.2 Landing page</h2>
+<p>The landing page explains the value proposition: cleaner prompts, cheaper routing, hard spending controls. Its animated "live feed" is explicitly marked as a simulated preview so it cannot be mistaken for real customer data, a transparency choice that avoids misleading claims. Reusable components handle reveal-on-scroll and animated counters. Integration snippets for curl, Python and Claude-style clients are generated in <code>lib/snippets.ts</code> so the dashboard guide and landing page remain consistent.</p>
+
+<h2>20.3 Dashboard</h2>
+<p>The dashboard presents usage charts using the analytics endpoint, a list of keys with create and revoke actions, and a one-time reveal panel for a newly created key with a copy button and the "cannot be shown again" warning. Over-limit and error responses from the server are shown as readable messages.</p>
+
+<h2>20.4 Billing page</h2>
+<p>The billing page offers top-up amounts between $5 and $500 and the two enterprise plans, requests a checkout from the backend, and redirects the browser to Paddle. After payment it polls or refreshes the wallet; the balance updates when the webhook has been processed, which may lag by seconds. The page lists top-ups with status, matching the ledger.</p>
+
+<h2>20.5 Owner screens</h2>
+<p>The owner screens consume <code>lib/owner-api.ts</code>, a thin typed wrapper over the owner routes that attaches the Firebase token. They provide tables with search and paging, a user-detail screen where all administrative actions are available (each requiring a reason where the server demands one), a demo-key manager and the audit list.</p>
+
+<h2>20.6 Security of the frontend</h2>
+<ul>
+<li>The only secrets in the browser are Firebase's public web configuration values, which are designed to be public; authorisation is enforced by the backend.</li>
+<li>API keys are shown once and not persisted in local storage by the application.</li>
+<li>React escapes rendered text by default, which blocks the usual reflected and stored XSS routes; feedback text and notes are rendered as text.</li>
+<li>The backend's CORS allow-list restricts which origins may call it from a browser.</li>
+</ul>
+
+<h2>20.7 Accessibility and design</h2>
+<p>The application uses a consistent design system with high-contrast text, focus-visible styling, semantic headings and responsive layouts. A formal accessibility audit (WCAG 2.2 AA) has not been performed and is recommended before launch.</p>
+</section>

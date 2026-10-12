@@ -1,0 +1,228 @@
+<section class="part"><h1>Part I<br>Foundations</h1><p>Why an AI gateway is needed, the ideas it builds on, who uses it, what it must do, and how the whole system fits together.</p></section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 1</span>Introduction and Problem Statement</h1>
+
+<h2>1.1 The situation</h2>
+<p>Large language models have become a general-purpose component of software. A support tool drafts replies, an editor rewrites paragraphs, an analytics product explains a chart, a coding assistant proposes a patch. Each of these features is, mechanically, an HTTP request to a model provider carrying a block of text and returning another block of text. The simplicity of that interface hides a set of operational problems that appear as soon as the feature is used by real people at real volume.</p>
+<p>The first problem is <strong>cost without control</strong>. Providers charge per token, and the price differs by more than an order of magnitude between a small model and a frontier model. An application that hard-codes one model pays frontier prices for tasks such as extracting a date from a sentence. Conversely an application that hard-codes the cheapest model gives poor answers on hard tasks. The right model depends on the request, but the application rarely knows the difficulty of the request before sending it.</p>
+<p>The second problem is <strong>prompt quality</strong>. People write prompts the way they write chat messages: with greetings, courtesies, trailing thanks, vague references and missing constraints. Those characters cost money and add noise, and a vague prompt gets a vague answer. A further hazard is that people paste things they should not: API keys, bearer tokens, email addresses, phone numbers. Once that text has been sent to a third-party provider it cannot be recalled.</p>
+<p>The third problem is <strong>credential sprawl</strong>. Provider keys are placed in environment files, CI settings and, regrettably, source repositories. Revoking one means touching every place it was copied. Giving a colleague or a demo audience access to a model means handing over the key itself.</p>
+<p>The fourth problem is <strong>visibility and accountability</strong>. Providers show an aggregate bill; they do not show which feature, key or customer caused it. An operator who resells or shares model access needs per-key usage, per-account balances, rate limits and an audit trail of administrative actions.</p>
+<p>The fifth problem is <strong>money handling</strong>. If a service charges its users, it must accept payments, credit balances exactly once, never allow a balance to go negative through concurrency, and keep a ledger that can be reconciled later. These are classically difficult properties, and they are easy to get subtly wrong.</p>
+
+<h2>1.2 What Relay is</h2>
+<p>Relay is a gateway that answers all five problems together. A customer signs in, creates one or more Relay keys, tops up a prepaid wallet, and points their client or SDK at Relay instead of at the provider. Relay authenticates the key, cleans and improves the prompt, picks a model tier that fits the difficulty of the task, forwards the call, and records exactly what was used and what it cost. The customer sees keys, balance and analytics in a dashboard; the operator sees everything in an owner console.</p>
+<div class="figure"><div class="box-diagram">
+<div class="node"><b>Client app</b><small>SDK, CLI, curl</small></div><div class="arrow">→</div>
+<div class="node dark"><b>Relay gateway</b><small>auth · pipeline · routing · wallet</small></div><div class="arrow">→</div>
+<div class="node"><b>LLM provider</b><small>OpenAI · Gemini · DeepSeek · Groq · Anthropic</small></div></div>
+<div class="cap">Figure 1.1 — Relay as an intermediary between callers and providers.</div></div>
+
+<h2>1.3 Objectives</h2>
+<p>The project is organised around a set of explicit objectives, which later chapters evaluate one by one.</p>
+<ol>
+<li><strong>Compatibility.</strong> Existing clients should work with minimal change. Relay therefore exposes an OpenAI-compatible endpoint, <code>/v1/chat/completions</code>, and an Anthropic-style endpoint, <code>/v1/messages</code>.</li>
+<li><strong>Prompt hygiene.</strong> Secrets and personal identifiers should be masked before leaving the gateway; boilerplate courtesy text should be removed; vague requests should be clarified instead of guessed at.</li>
+<li><strong>Cost-aware routing.</strong> Simple requests should reach a small model, hard ones a large model, based on a classification of the refined prompt.</li>
+<li><strong>Strict billing integrity.</strong> Balances must be exact, never negative, and consistent under concurrent use; payments must be credited once and only once.</li>
+<li><strong>Operator control.</strong> An authorised operator must be able to inspect, suspend, adjust and audit without direct database access.</li>
+<li><strong>Safety by construction.</strong> Keys are stored hashed; webhooks are verified; request bodies are bounded; the system fails closed when billing or analysis is unavailable.</li>
+<li><strong>Low operating cost.</strong> The system should run on free or low-cost tiers during early validation (Render for the backend, Vercel for the frontend, a managed PostgreSQL database).</li>
+</ol>
+
+<h2>1.4 Scope</h2>
+<p>This book covers the repository as it stands: a FastAPI backend of several thousand lines, a Next.js frontend, an evaluation harness and a test suite. It does not cover the commercial or legal activities that a real launch requires, though Chapter 26 lists them. It does not describe providers' internals; it describes how Relay talks to them.</p>
+<table><caption>Table 1.1 — What is and is not in scope</caption>
+<tr><th>In scope</th><th>Out of scope</th></tr>
+<tr><td>Gateway endpoints, authentication, rate limiting</td><td>Provider model quality benchmarking</td></tr>
+<tr><td>Prompt pipeline, routing, optimizer budgeting</td><td>Training or fine-tuning models</td></tr>
+<tr><td>Wallet, reservations, Paddle top-ups, enterprise plans</td><td>Tax, invoicing and legal compliance (a launch task)</td></tr>
+<tr><td>Owner console, audit log, feedback</td><td>Customer-support tooling beyond feedback triage</td></tr>
+<tr><td>Frontend pages, deployment recipe, tests</td><td>Native mobile applications</td></tr>
+</table>
+
+<h2>1.5 Contributions of the project</h2>
+<p>Relay is not novel in any single ingredient: API gateways, secret scanners and prepaid wallets all exist. Its contribution is the <em>combination</em>, engineered with unusual attention to correctness at the seams: the way a wallet reservation is sized before a call and reconciled after; the way a prompt-analysis budget is reserved in worst-case terms before the optimizer is contacted; the way a payment webhook cross-checks seven independent facts before crediting money; and the way a clarifying question short-circuits the whole upstream call at zero provider cost.</p>
+
+<h2>1.6 Reading guide</h2>
+<p>Readers interested only in the product may read Chapters 1, 3, 4 and 20. Engineers who will maintain the code should read Part II in order, because each chapter assumes the previous one. Reviewers concerned with risk should go directly to Chapters 21, 25 and 26.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 2</span>Background and Related Concepts</h1>
+<p>This chapter introduces the ideas that Relay assembles. A reader familiar with LLM APIs and payments can skim it; others will find the vocabulary used throughout the book.</p>
+
+<h2>2.1 Large language model APIs</h2>
+<p>A chat-style LLM API accepts a list of <em>messages</em>, each with a <em>role</em> (<code>system</code>, <code>user</code>, <code>assistant</code>) and <em>content</em>. It returns a completion and reports how many <em>tokens</em> were consumed on input and produced on output. A token is a sub-word unit; English text averages roughly four characters per token. Providers charge separately per million input tokens and per million output tokens, with output typically priced several times higher.</p>
+<p>Two wire formats dominate. The <strong>OpenAI Chat Completions</strong> format has become a de-facto standard that other vendors, including Google's Gemini, DeepSeek and Groq, mimic at compatibility endpoints. The <strong>Anthropic Messages</strong> format differs: the system prompt is a separate field, content is a list of typed blocks, and the response has <code>content</code> blocks and a <code>stop_reason</code>. Relay supports both because its customers' tools do. The OpenAI-compatible path serves OpenAI, Gemini, DeepSeek and Groq; the Messages path serves Anthropic.</p>
+
+<h2>2.2 The gateway pattern</h2>
+<p>An API gateway is a reverse proxy that centralises cross-cutting concerns: authentication, rate limiting, logging, request shaping and billing. In the LLM context, a gateway also normalises providers and can implement <em>routing</em>: choosing the model per request. Existing open-source and commercial LLM gateways follow this pattern; Relay's distinguishing feature is that the routing decision is itself informed by an LLM-assisted analysis of the prompt, and that the gateway is also the biller.</p>
+
+<h2>2.3 Prompt optimisation</h2>
+<p>Prompt optimisation covers any transformation applied to a prompt before the main call in order to improve the answer, lower the cost, or both. Techniques include removing filler, clarifying instructions, adding structure, and asking for missing information. A central design question is <em>how far to go</em>: an optimiser that invents requirements changes the user's intent. Relay's analysis prompt is explicit that the refined prompt must preserve intent and constraints and add no requirements. Section 10.5 discusses this in detail.</p>
+
+<h2>2.4 Model tiering and routing</h2>
+<p>Model families are commonly offered in sizes: small and cheap, medium, and large and expensive. For many tasks, the small model is adequate. Tiered routing assigns each request a difficulty class — here <code>low</code>, <code>medium</code> or <code>high</code> — and maps each class to a concrete model. Relay's mapping is configurable by environment variable and, failing that, inferred from recognisable name patterns in the provider's live model catalogue (for example Haiku/Sonnet/Opus for Anthropic, nano/mini for OpenAI, flash-lite/flash/pro for Gemini).</p>
+
+<h2>2.5 Bring your own key (BYOK)</h2>
+<p>In a BYOK model the customer supplies their own provider key with each request. The gateway forwards it but does not pay the provider; the customer's provider account bears the model cost. Relay uses BYOK for the OpenAI-compatible providers and for Anthropic, and charges only for its own service (the gateway fee) against the prepaid wallet. The provider key travels in the <code>x-provider-api-key</code> header and is never stored.</p>
+
+<h2>2.6 Prepaid wallets and the reserve–settle pattern</h2>
+<p>A prepaid wallet holds money the customer has already paid. The difficulty is that the cost of a request is unknown until the provider replies, but the balance must not be overspent by requests running in parallel. The standard remedy, borrowed from payment card authorisation, is <em>reserve then settle</em>: before the call, set aside the maximum possible cost (the <em>hold</em>); after the call, charge the actual cost and release the remainder. Chapter 13 describes how Relay realises this with conditional <code>UPDATE</code> statements so that the check and the hold are one atomic operation in the database.</p>
+
+<h2>2.7 Webhooks and idempotency</h2>
+<p>Payment providers confirm payments asynchronously by calling a URL on the merchant's server: a <em>webhook</em>. Because the call crosses the public internet, it must be authenticated (here with an HMAC-SHA256 signature over a timestamp and the raw body), and because it can be delivered more than once, the handler must be <em>idempotent</em>: a replay must not credit the customer twice. Chapter 14 shows both properties in the code.</p>
+
+<h2>2.8 Fixed-point money</h2>
+<p>Floating-point numbers cannot represent most decimal fractions exactly, and accumulating them drifts. Relay stores money as integers in <em>nanos</em> (10<sup>-9</sup> USD) held in 64-bit columns, and uses Python's <code>Decimal</code> for the arithmetic that converts token counts and per-million prices into nanos, always rounding <em>up</em> (ceiling) when computing a charge so that the operator is never short by a fraction. The 64-bit limit permits balances up to about 9.2 billion dollars, a bound the code makes explicit with <code>MAX_BUDGET_NANOS</code>.</p>
+
+<h2>2.9 Identity: authenticating people versus programs</h2>
+<p>Relay separates two kinds of caller. <em>People</em> use the dashboard and authenticate with Firebase Authentication; the backend verifies the Firebase ID token and requires a verified email. <em>Programs</em> call the gateway with a Relay API key. The two credential types are never interchangeable: a Firebase token cannot call <code>/v1/messages</code>, and a Relay key cannot manage an account. This separation limits the blast radius of a leaked credential.</p>
+
+<h2>2.10 Threat vocabulary</h2>
+<p>Chapter 21 uses the STRIDE categories — Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege — to organise the threat model, and refers to the OWASP API Security Top 10 where relevant (for example broken object-level authorisation, which the account endpoints guard against by always filtering on the authenticated user's id). <em>Prompt injection</em> is the LLM-specific threat in which text inside the user's message tries to override the system's instructions; Relay treats user content as untrusted data in both its analysis prompts and its forwarded system policy.</p>
+
+<table><caption>Table 2.1 — Concept to chapter map</caption>
+<tr><th>Concept</th><th>Where it is implemented</th><th>Chapter</th></tr>
+<tr><td>Gateway pattern</td><td><code>main.py</code> endpoints</td><td>9</td></tr>
+<tr><td>Prompt optimisation</td><td><code>pipeline.py</code> layers 1–3 and 5</td><td>10</td></tr>
+<tr><td>Tier routing</td><td><code>route_provider_model</code></td><td>11</td></tr>
+<tr><td>BYOK</td><td><code>x-provider-api-key</code> header</td><td>9, 11</td></tr>
+<tr><td>Reserve–settle</td><td><code>reserve_wallet_charge</code>, <code>record_usage</code></td><td>13</td></tr>
+<tr><td>Webhook verification</td><td><code>_verify_paddle_signature</code></td><td>14</td></tr>
+<tr><td>Fixed-point money</td><td>nanos, <code>Decimal</code></td><td>13</td></tr>
+<tr><td>Identity split</td><td><code>verify_firebase_user</code>, <code>verify_api_key</code></td><td>7, 8</td></tr>
+</table>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 3</span>Requirements, Personas and Use Cases</h1>
+
+<h2>3.1 Personas</h2>
+<h3>The developer (primary customer)</h3>
+<p>A developer integrates LLM features into an application. She wants one key to put in her client, an OpenAI-compatible or Anthropic-compatible endpoint, a clear error when something is wrong, and a way to see how much she has spent. She cares about latency and about not being surprised by a bill.</p>
+<h3>The team lead or enterprise buyer</h3>
+<p>He manages many developers and services. He needs many keys (one per service or environment), the ability to revoke any key instantly, and a single wallet funding all of them. The enterprise plans (200 or 1,000 active keys) exist for him.</p>
+<h3>The operator (owner)</h3>
+<p>The operator runs Relay itself. She needs to know whether the system is healthy and profitable, find a specific customer, suspend an abusive account, correct a balance after a support case, and prove later that she did so. She also issues time-limited demo keys for sales conversations.</p>
+<h3>The evaluator or demo audience</h3>
+<p>A prospective customer receives a demo key. It must work immediately, be capped in spending and lifetime, and be unable to harm the operator financially.</p>
+<h3>The adversary</h3>
+<p>Not a user, but a persona the design must anticipate: someone who steals a key, forges a webhook, floods the gateway, tries to overspend a wallet with parallel requests, or injects instructions into a prompt.</p>
+
+<h2>3.2 Functional requirements</h2>
+<table><caption>Table 3.1 — Functional requirements and where they are met</caption>
+<tr><th style="width:9%">ID</th><th>Requirement</th><th style="width:16%">Chapter</th></tr>
+<tr><td>FR-1</td><td>A visitor can create an account and sign in; email must be verified before account features are usable.</td><td>7, 20</td></tr>
+<tr><td>FR-2</td><td>A signed-in user can create, label, list and revoke gateway API keys; a raw key is shown exactly once.</td><td>8</td></tr>
+<tr><td>FR-3</td><td>A caller with a key can send chat requests in OpenAI-compatible or Anthropic Messages form, streaming or not.</td><td>9</td></tr>
+<tr><td>FR-4</td><td>Secrets in prompts are masked before being forwarded.</td><td>10</td></tr>
+<tr><td>FR-5</td><td>Boilerplate pleasantries are stripped; greeting-only messages receive a free canned reply.</td><td>10</td></tr>
+<tr><td>FR-6</td><td>Vague prompts trigger a clarifying question rather than an upstream call.</td><td>10</td></tr>
+<tr><td>FR-7</td><td>Each forwarded request is routed to a low, medium or high tier model according to complexity.</td><td>11</td></tr>
+<tr><td>FR-8</td><td>Prompt analysis cost is capped by a monthly budget.</td><td>12</td></tr>
+<tr><td>FR-9</td><td>Customers hold a single prepaid wallet shared by all of their keys.</td><td>13</td></tr>
+<tr><td>FR-10</td><td>Customers can add funds by card via Paddle checkout; balance is credited only on a verified webhook.</td><td>14</td></tr>
+<tr><td>FR-11</td><td>Customers can buy a one-time plan raising the active-key limit to 200 or 1,000.</td><td>15</td></tr>
+<tr><td>FR-12</td><td>Customers can view usage analytics for 7, 30 or 90 days.</td><td>16</td></tr>
+<tr><td>FR-13</td><td>The gateway rate-limits each key per UTC minute, with overrides per account.</td><td>17</td></tr>
+<tr><td>FR-14</td><td>Owners can search users, view details, suspend or restore, adjust balances with a reason, set key limits and rate limits, enable or disable keys, and export users to CSV.</td><td>18</td></tr>
+<tr><td>FR-15</td><td>Owners can issue and revoke capped, expiring demo keys.</td><td>18</td></tr>
+<tr><td>FR-16</td><td>Every owner action is written to an audit log.</td><td>18</td></tr>
+<tr><td>FR-17</td><td>Customers can submit categorised feedback; owners can triage it.</td><td>19</td></tr>
+</table>
+
+<h2>3.3 Non-functional requirements</h2>
+<table><caption>Table 3.2 — Non-functional requirements</caption>
+<tr><th style="width:20%">Quality</th><th>Requirement</th></tr>
+<tr><td>Correctness</td><td>Balances are integers; no negative balance; no double credit; reserved funds always released or settled.</td></tr>
+<tr><td>Security</td><td>No raw keys at rest; verified identities; signed webhooks; bounded bodies; security headers on every response; least-privilege CORS.</td></tr>
+<tr><td>Availability</td><td>Fail closed on billing misconfiguration; degrade gracefully (clear 5xx with a reason) when providers or the optimizer are unavailable.</td></tr>
+<tr><td>Performance</td><td>Optimizer calls limited to short timeouts (8 s analysis, 5 s catalogue); provider calls 60 s; catalogue results cached 300 s.</td></tr>
+<tr><td>Portability</td><td>Runs on SQLite for local work and PostgreSQL in production using the same code.</td></tr>
+<tr><td>Observability</td><td>Every request outcome, status and token count is recorded as a usage event.</td></tr>
+<tr><td>Maintainability</td><td>Behaviour is covered by 131 automated tests; configuration through environment variables.</td></tr>
+<tr><td>Cost</td><td>Deployable on free tiers; per-request optimizer overhead bounded by a monthly budget.</td></tr>
+</table>
+
+<h2>3.4 Use cases</h2>
+<h3>UC-1: First request</h3>
+<ol><li>The developer signs up and verifies her email.</li><li>She creates a key labelled "dev"; the dashboard shows <code>gw_…</code> once.</li><li>She tops up $10 through Paddle.</li><li>She sends a request with <code>x-api-key</code>, <code>x-provider: openai</code> and her OpenAI key.</li><li>Relay masks, refines, routes and forwards; she receives a normal completion.</li><li>The dashboard shows the event, the model used and the fee.</li></ol>
+<h3>UC-2: A vague prompt</h3>
+<p>The caller sends "make it better". The analysis step returns intent <code>clarify</code> with a question such as "What would you like improved, and in what way?". Relay returns that question immediately with <code>stop_reason: "guardrail_triggered"</code> and does not contact the provider, so the caller pays only the small optimizer cost, which the platform absorbs.</p>
+<h3>UC-3: Insufficient balance</h3>
+<p>The wallet's available balance (balance minus reservations) is smaller than the worst-case cost of the request. Relay returns HTTP 402 with a clear message before any provider call is made.</p>
+<h3>UC-4: Abusive account</h3>
+<p>The operator finds the account in the owner console, suspends it with a reason, and every key of that account immediately receives HTTP 403. The action and reason are in the audit log.</p>
+<h3>UC-5: Sales demo</h3>
+<p>The operator creates a demo key. The prospect uses it with their own Anthropic key. The demo key is limited to 20 requests per minute, a $5 usage cap and a 30-day life, and is confined to the Anthropic Messages endpoint.</p>
+<h3>UC-6: Payment dispute</h3>
+<p>A customer claims a top-up did not arrive. The operator opens the payments view, filters by status, finds the Paddle transaction id and its pending or completed state, and cross-references the wallet transaction ledger.</p>
+
+<h2>3.5 Assumptions and constraints</h2>
+<ul>
+<li>The platform operator holds at least one Groq key for the optimizer (several can be pooled round-robin) and, for demo and fallback routes, server-side provider keys.</li>
+<li>Providers expose a model-list endpoint, so that routing can verify that a model is actually available to a given key.</li>
+<li>Paddle runs in sandbox mode until the business is approved for live payments.</li>
+<li>All times are stored in UTC without timezone information; the rate-limit window is the UTC minute.</li>
+</ul>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 4</span>System Architecture</h1>
+
+<h2>4.1 Context</h2>
+<p>Relay is a three-tier web system plus external services. Browsers talk to a Next.js frontend. The frontend and API clients talk to a FastAPI backend. The backend talks to a relational database and to five external services: Firebase Authentication, Paddle, Groq (the optimizer), and the model providers on the customer's behalf.</p>
+<div class="figure"><div class="stack">
+<div class="node"><b>Browser / SDK / CLI</b><small>People use the dashboard; programs use Relay keys</small></div><div class="down">▼</div>
+<div class="node dark"><b>Frontend — Next.js 16 / React 19 (Vercel)</b><small>landing · login · dashboard · billing · owner console</small></div><div class="down">▼</div>
+<div class="node dark"><b>Backend — FastAPI / Uvicorn (Render)</b><small>auth · pipeline · routing · wallet · webhooks · owner API</small></div><div class="down">▼</div>
+<div class="box-diagram"><div class="node"><b>PostgreSQL</b><small>(SQLite locally)</small></div><div class="node"><b>Firebase Auth</b><small>ID tokens</small></div><div class="node"><b>Paddle</b><small>checkout · webhooks</small></div><div class="node"><b>Groq</b><small>optimizer</small></div><div class="node"><b>Providers</b><small>OpenAI · Gemini · DeepSeek · Groq · Anthropic</small></div></div>
+</div><div class="cap">Figure 4.1 — Deployment architecture.</div></div>
+
+<h2>4.2 Backend modules</h2>
+<table><caption>Table 4.1 — Backend source modules</caption>
+<tr><th style="width:22%">Module</th><th>Responsibility</th></tr>
+<tr><td><code>main.py</code></td><td>The FastAPI application: middleware, request models, authentication dependencies, wallet and optimizer-budget logic, all customer and owner routes, the Paddle webhook, and both chat endpoints.</td></tr>
+<tr><td><code>pipeline.py</code></td><td>The prompt pipeline: provider detection, secret masking, fluff removal, LLM analysis and refinement, complexity classification, provider model discovery and tier routing.</td></tr>
+<tr><td><code>models.py</code></td><td>SQLAlchemy models for every table, plus the API-key hashing helper.</td></tr>
+<tr><td><code>database.py</code></td><td>Engine and session factory; SQLite locally, PostgreSQL through <code>DATABASE_URL</code>; refuses to start in production without a database URL.</td></tr>
+<tr><td><code>owner.py</code></td><td>Owner-console operations: overview metrics, user listing and detail, suspension, notes, balance adjustment, key limits, key state, rate limits, demo keys, payments, activity, feedback, CSV export and the audit log.</td></tr>
+<tr><td><code>firebase_identity.py</code></td><td>Initialises Firebase Admin from server-side service-account JSON and verifies ID tokens with revocation checks.</td></tr>
+<tr><td><code>seed.py</code>, <code>seed_db.py</code></td><td>Local helpers to create a user and test key.</td></tr>
+<tr><td><code>evals/</code></td><td>The routing-quality evaluation harness and its case file.</td></tr>
+</table>
+
+<h2>4.3 Layered view of one gateway request</h2>
+<div class="figure"><div class="stack">
+<div class="node"><b>1 · Transport guards</b><small>body-size limit · CORS · security headers</small></div><div class="down">▼</div>
+<div class="node"><b>2 · Authentication &amp; policy</b><small>key hash lookup · active? · suspended? · demo expiry · rate limit</small></div><div class="down">▼</div>
+<div class="node"><b>3 · Prompt pipeline</b><small>L1 mask · L2 fluff · L3 analyse &amp; refine · L5 clarify guardrail</small></div><div class="down">▼</div>
+<div class="node"><b>4 · Routing</b><small>discover live model catalogue · select tier model</small></div><div class="down">▼</div>
+<div class="node"><b>5 · Billing hold</b><small>reserve worst-case fee against the account wallet</small></div><div class="down">▼</div>
+<div class="node dark"><b>6 · Upstream call</b><small>OpenAI-compatible or Anthropic Messages · optional streaming</small></div><div class="down">▼</div>
+<div class="node"><b>7 · Settlement &amp; accounting</b><small>actual fee charged · remainder released · usage event &amp; charge record written</small></div></div>
+<div class="cap">Figure 4.2 — The seven stages of a gateway request.</div></div>
+
+<h2>4.4 Frontend structure</h2>
+<p>The frontend is a Next.js App Router project. Pages live under <code>frontend/src/app</code>: the landing page, <code>/login</code>, <code>/dashboard</code> (overview, keys, analytics, guide, billing, feedback), <code>/pay</code> (checkout return), <code>/owner-login</code> and the <code>/owner</code> section (overview, users and a user detail page, payments, demo keys, activity, feedback and audit). Shared code lives in <code>frontend/src/lib</code>: <code>account-session.tsx</code> (Firebase session and API helper), <code>owner-api.ts</code> (typed owner calls), <code>firebase.ts</code> (client SDK initialisation) and <code>snippets.ts</code> (copy-ready code samples shown in the guide).</p>
+
+<h2>4.5 Cross-cutting design decisions</h2>
+<table><caption>Table 4.2 — Principal design decisions and rationale</caption>
+<tr><th style="width:24%">Decision</th><th>Rationale and consequence</th></tr>
+<tr><td>Hash API keys with SHA-256</td><td>Keys are random 256-bit tokens, so a fast hash is sufficient; a database leak does not reveal usable keys. Cost: a lost key cannot be recovered, only replaced.</td></tr>
+<tr><td>Account-wide wallet, not per-key</td><td>Simpler for customers: revoking a key never strands money. The legacy per-key wallet table is retained and migrated on first use.</td></tr>
+<tr><td>Money as integer nanos</td><td>Exact arithmetic, no float drift; supports sub-cent per-request charges.</td></tr>
+<tr><td>Reserve before call, settle after</td><td>Prevents overspend under concurrency using a conditional UPDATE.</td></tr>
+<tr><td>Fail closed when analysis is unavailable</td><td>A request that cannot be analysed is not forwarded (HTTP 503) rather than sent unprotected.</td></tr>
+<tr><td>Credit only on a verified webhook</td><td>A browser redirect can be forged; a signed server-to-server event cannot.</td></tr>
+<tr><td>Database-level atomic rate limiting</td><td>An upsert with a conditional update claims a slot atomically, so the limit holds across multiple backend processes.</td></tr>
+<tr><td>Separate people and program credentials</td><td>Firebase tokens for the dashboard, Relay keys for the gateway.</td></tr>
+<tr><td>Owner access by email allowlist</td><td>Owners sign in normally; <code>OWNER_EMAILS</code> decides who may reach <code>/owner</code> APIs; an empty list disables the console.</td></tr>
+</table>
+
+<h2>4.6 Request-state vocabulary</h2>
+<p>Several words recur in logs and tables. A usage event has an <code>outcome</code>: <code>completed</code> (a successful forwarded call), <code>clarification</code> (the guardrail answered), <code>social</code> (a free canned reply), or <code>failed</code>. A wallet reservation has a <code>state</code>: <code>pending</code> (funds held), <code>settled</code> (charged), <code>released</code> (hold returned without a charge) or <code>pending_usage</code> (the call succeeded but the provider did not report usage, so reconciliation is outstanding). A Paddle top-up and an enterprise plan purchase each have a <code>status</code>: <code>pending</code> or <code>completed</code>.</p>
+</section>

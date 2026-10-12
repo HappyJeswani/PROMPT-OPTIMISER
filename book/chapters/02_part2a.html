@@ -1,0 +1,271 @@
+<section class="part"><h1>Part II<br>The Backend</h1><p>From the data model to the request lifecycle, the prompt pipeline, routing, the wallet and the payment integration.</p></section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 5</span>Technology Stack and Repository Layout</h1>
+
+<h2>5.1 Languages and frameworks</h2>
+<table><caption>Table 5.1 — Technology stack</caption>
+<tr><th style="width:22%">Layer</th><th style="width:28%">Technology</th><th>Why it was chosen</th></tr>
+<tr><td>Backend language</td><td>Python 3.13</td><td>Rich ecosystem for HTTP, data and AI; fast iteration; <code>Decimal</code> for exact money arithmetic.</td></tr>
+<tr><td>Web framework</td><td>FastAPI on Uvicorn</td><td>Async request handling, dependency injection for authentication, Pydantic validation, automatic request-model errors.</td></tr>
+<tr><td>Validation</td><td>Pydantic models with <code>extra="forbid"</code></td><td>Unknown fields in owner and account requests are rejected rather than ignored.</td></tr>
+<tr><td>ORM</td><td>SQLAlchemy (declarative)</td><td>Portable between SQLite and PostgreSQL; supports <code>SELECT … FOR UPDATE</code>, conditional updates and dialect-specific upserts.</td></tr>
+<tr><td>Database</td><td>SQLite (local) / PostgreSQL (psycopg driver, production)</td><td>Zero-setup local development, managed durability in production.</td></tr>
+<tr><td>HTTP clients</td><td><code>httpx</code> (async) and <code>requests</code> (threadpool)</td><td>Streaming upstream responses use httpx; short synchronous calls to the optimizer, catalogues and Paddle use requests inside a threadpool.</td></tr>
+<tr><td>Identity</td><td>Firebase Authentication + firebase-admin</td><td>Offloads password handling, email verification and token issuance.</td></tr>
+<tr><td>Payments</td><td>Paddle Billing (sandbox first)</td><td>Merchant-of-record model that handles tax and compliance on the operator's behalf.</td></tr>
+<tr><td>Optimizer LLM</td><td>Groq (default model <code>openai/gpt-oss-20b</code>)</td><td>Very low latency and low price per token for the analysis step.</td></tr>
+<tr><td>Frontend</td><td>Next.js 16, React 19, TypeScript</td><td>App Router, client components for interactive dashboards.</td></tr>
+<tr><td>Hosting</td><td>Render (backend), Vercel (frontend)</td><td>Free tiers suitable for validation.</td></tr>
+</table>
+
+<h2>5.2 Repository layout</h2>
+<pre><code>PROMPT_OPTIMSER_2/
+├── main.py                  FastAPI application (routes, auth, wallet, webhook)
+├── pipeline.py              Prompt pipeline and model routing
+├── models.py                SQLAlchemy models + hash_api_key
+├── database.py              Engine / session factory
+├── owner.py                 Owner-console operations
+├── firebase_identity.py     Firebase ID-token verification
+├── seed.py, seed_db.py      Local data helpers
+├── render.yaml              Render service definition
+├── requirements.txt         Python dependencies
+├── DEPLOYMENT.md            Free-tier deployment guide
+├── .env.example             Documented configuration template
+├── evals/                   Routing evaluation harness and cases
+├── tests/                   Pytest suites (gateway, pipeline, owner, evaluation, database)
+└── frontend/                Next.js application
+    └── src/
+        ├── app/             Pages and CSS (landing, login, dashboard, owner, pay)
+        └── lib/             Firebase client, session helper, owner API, snippets</code></pre>
+
+<h2>5.3 Process model</h2>
+<p>The backend runs as a single Uvicorn process under Render. Endpoint handlers are <code>async</code>; blocking work (SQLAlchemy sessions, the <code>requests</code>-based optimizer call, Firebase verification, Paddle API calls) is pushed to the threadpool with <code>run_in_threadpool</code> or is performed in plain <code>def</code> routes, which FastAPI runs in its threadpool automatically. All shared state that must survive restarts or be consistent between processes lives in the database; the only in-process state is a pair of small caches (the provider model catalogue and the Groq model list) and the round-robin index of the Groq key pool.</p>
+
+<h2>5.4 Start-up behaviour</h2>
+<p>At import time the application: loads <code>.env</code>; decides whether to expose the OpenAPI documentation (only when <code>EXPOSE_API_DOCS</code> is truthy); installs the body-size middleware, the CORS middleware and the security-header middleware; creates any missing tables with <code>Base.metadata.create_all</code>; and validates that <code>RATE_LIMIT_REQUESTS_PER_MINUTE</code> is at least one, refusing to start otherwise. <code>database.py</code> additionally refuses to start in production (<code>APP_ENV=production</code>) without a configured <code>DATABASE_URL</code>, so a production instance can never silently use a throw-away SQLite file.</p>
+<div class="callout warn"><b class="t">Schema evolution</b><p><code>create_all</code> creates missing tables but does not alter existing ones. The repository contains no migration tool such as Alembic; adding a column to an existing production table would require a manual migration. Chapter 26 lists this as a pre-launch item.</p></div>
+
+<h2>5.5 Dependencies</h2>
+<p>The Python requirements file lists nine packages covering the web framework, ASGI server, HTTP clients, ORM, PostgreSQL driver, environment loading and Firebase Admin. The small list is itself a security asset: fewer dependencies mean a smaller supply-chain surface. The frontend adds Next.js, React, the Firebase client SDK and standard TypeScript and lint tooling.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 6</span>The Data Model</h1>
+<p>Relay's persistent state is described by SQLAlchemy models in <code>models.py</code>. This chapter explains the entities and their relationships and the rules that govern them. The complete, generated column listing is in Appendix A.</p>
+
+<h2>6.1 Entity overview</h2>
+<table><caption>Table 6.1 — Tables grouped by domain</caption>
+<tr><th style="width:20%">Domain</th><th>Tables</th></tr>
+<tr><td>Identity</td><td><code>users</code>, <code>firebase_accounts</code></td></tr>
+<tr><td>Access</td><td><code>gateway_api_keys</code>, <code>gateway_demo_keys</code>, <code>gateway_rate_limit_buckets</code>, <code>gateway_rate_limit_overrides</code></td></tr>
+<tr><td>Usage</td><td><code>gateway_usage_events</code>, <code>gateway_charge_estimates</code></td></tr>
+<tr><td>Money</td><td><code>gateway_account_wallets</code>, <code>gateway_wallets</code> (legacy), <code>gateway_wallet_reservations</code>, <code>gateway_wallet_transactions</code></td></tr>
+<tr><td>Payments</td><td><code>gateway_paddle_top_ups</code>, <code>gateway_enterprise_plan_purchases</code>, <code>gateway_enterprise_entitlements</code></td></tr>
+<tr><td>Operations</td><td><code>gateway_account_statuses</code>, <code>gateway_feedback</code>, <code>gateway_feedback_statuses</code>, <code>gateway_owner_audit_logs</code></td></tr>
+<tr><td>Budget</td><td><code>groq_optimizer_monthly_budgets</code></td></tr>
+</table>
+<div class="figure"><div class="stack">
+<div class="box-diagram"><div class="node dark"><b>users</b><small>email (unique)</small></div><div class="node"><b>firebase_accounts</b><small>firebase_uid (unique) → user</small></div></div><div class="down">│ 1 : N</div>
+<div class="box-diagram"><div class="node"><b>gateway_api_keys</b><small>hashed_key · is_active · label</small></div><div class="node"><b>gateway_account_wallets</b><small>1 : 1 with user · balance · reserved</small></div><div class="node"><b>enterprise_entitlements</b><small>max_active_keys</small></div></div><div class="down">│ 1 : N</div>
+<div class="box-diagram"><div class="node"><b>usage_events</b></div><div class="node"><b>charge_estimates</b></div><div class="node"><b>wallet_reservations</b></div><div class="node"><b>wallet_transactions</b></div><div class="node"><b>paddle_top_ups</b></div></div></div>
+<div class="cap">Figure 6.1 — Core entity relationships (simplified).</div></div>
+
+<h2>6.2 Identity tables</h2>
+<h3>users</h3>
+<p>One row per customer, keyed by integer id with a unique, indexed <code>email</code>. A user is the "master account" that owns keys, the wallet and entitlements. Email is the human-visible identifier and is lower-cased by the authentication layer before use.</p>
+<h3>firebase_accounts</h3>
+<p>Links a Firebase UID to a user with a one-to-one relationship (<code>user_id</code> unique, <code>firebase_uid</code> unique and indexed, delete cascades). Mapping by UID rather than by email means that a changed email address in Firebase does not orphan the account.</p>
+
+<h2>6.3 Access tables</h2>
+<h3>gateway_api_keys</h3>
+<p>Each row holds a <code>hashed_key</code> (unique, indexed), a soft-disable flag <code>is_active</code>, an optional human <code>label</code> and a creation time. The legacy <code>token_balance</code> column (default 100,000) is retained from an early token-based design and is not used for USD wallet accounting; keys created through the dashboard set it to 0. The raw key is never stored.</p>
+<h3>gateway_demo_keys</h3>
+<p>An extension row, keyed by <code>api_key_id</code>, that marks a key as a demo key and records <code>created_by_email</code>, a spending cap (<code>max_usage_nanos</code>), what has been spent and what is currently reserved, an <code>expires_at</code> time and a creation time. Demo keys do not draw on a customer wallet; they draw on this capped allowance.</p>
+<h3>gateway_rate_limit_buckets and overrides</h3>
+<p>The bucket table has one row per (key, UTC-minute window) with a request counter and a unique constraint on that pair, which is what makes the atomic upsert in Chapter 17 possible. Old windows are deleted opportunistically. The override table stores an optional per-account requests-per-minute value set by the owner.</p>
+
+<h2>6.3b Usage tables</h2>
+<h3>gateway_usage_events</h3>
+<p>One row for every request that passes authentication, including failures, clarifications and social replies. Columns: key id, timestamp, <code>outcome</code>, <code>model</code> (provider-qualified where applicable), <code>complexity</code>, input and output token counts (nullable when unknown), and <code>status_code</code>. A composite index on (<code>api_key_id</code>, <code>created_at</code>) supports the analytics queries.</p>
+<h3>gateway_charge_estimates</h3>
+<p>At most one per usage event (unique on <code>usage_event_id</code>). It snapshots the model, token counts, the two per-million prices in force, the fee in nanos and a flag <code>is_billable</code>. A billable row is a real charge posted to a wallet; a non-billable row is an <em>estimate</em> recorded for requests that were not wallet-reserved. Snapshotting prices means later price changes never rewrite history.</p>
+
+<h2>6.4 Money tables</h2>
+<h3>gateway_account_wallets</h3>
+<p>The authoritative balance: <code>user_id</code> is the primary key; <code>balance_nanos</code> and <code>reserved_nanos</code> are 64-bit integers. <em>Available</em> balance is defined as <code>balance_nanos − reserved_nanos</code>. The invariants the code maintains are: reserved never exceeds balance at the time of reservation, reserved is returned on settlement or release, and balance is reduced only by a settled charge or an owner debit.</p>
+<h3>gateway_wallets (legacy)</h3>
+<p>The former per-key wallet. When an account wallet is first created for a user, any legacy wallets belonging to that user's keys are summed into it (see <code>_get_or_create_account_wallet</code>), performing a one-time migration.</p>
+<h3>gateway_wallet_reservations</h3>
+<p>A UUID-keyed row per hold, with the key, state, held amount, the two prices in force at reservation, the model and, after resolution, the linked usage event. It is the audit trail that explains where reserved funds went.</p>
+<h3>gateway_wallet_transactions</h3>
+<p>An append-only ledger: key, optional reservation (unique, so a reservation can be charged only once), kind (for example <code>usage</code>, <code>paddle_top_up</code> and owner adjustments), a signed amount in nanos and the balance after the entry. A reconciliation reads this table to prove that the wallet balance equals the sum of its entries.</p>
+
+<h2>6.5 Payment tables</h2>
+<p><code>gateway_paddle_top_ups</code> stores one pending record per checkout, keyed uniquely by Paddle transaction id, with the user, the key through which the purchase was made, the amount in nanos, a status and a completion time. <code>gateway_enterprise_plan_purchases</code> mirrors it for plan purchases and adds <code>max_active_keys</code>. <code>gateway_enterprise_entitlements</code> holds, per user, the highest active-key limit ever purchased.</p>
+
+<h2>6.6 Operations tables</h2>
+<p><code>gateway_account_statuses</code> holds owner-controlled state: <code>is_suspended</code>, a reason and private notes. The absence of a row means a normal account, so ordinary users cost no storage. <code>gateway_feedback</code> stores customer messages (up to 4,000 characters) by category; <code>gateway_feedback_statuses</code> separates the owner-controlled resolved flag so customers cannot see or alter triage state. <code>gateway_owner_audit_logs</code> records actor email, action, optional target user and a details string of up to 2,000 characters, indexed by time and target.</p>
+<p><code>groq_optimizer_monthly_budgets</code> is keyed by the first instant of a month and tracks spent and reserved nanos for the platform's own optimizer cost (Chapter 12).</p>
+
+<h2>6.7 Design observations</h2>
+<ul>
+<li><strong>Timestamps</strong> are naive UTC datetimes, produced with a timezone-aware <code>now</code> and then stripped of tzinfo. The convention is consistent but means every API serialiser appends a literal <code>Z</code>.</li>
+<li><strong>Cascades.</strong> Wallets, entitlements, status rows and reservations cascade on user or key deletion, but usage events do not carry an <code>ON DELETE</code> rule. The application never deletes users or keys (revocation is a soft disable), so history is preserved.</li>
+<li><strong>Money columns</strong> are <code>BigInteger</code>; price columns are <code>Numeric(18, 8)</code>, large enough for any realistic per-million price with eight decimals.</li>
+<li><strong>Indexes</strong> exist on the columns used for lookups: hashed key, email, firebase uid, usage by key and time, reservations by key, transactions by key and time.</li>
+</ul>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 7</span>Identity, Accounts and Sessions</h1>
+
+<h2>7.1 Why Firebase</h2>
+<p>Handling passwords correctly — hashing, reset flows, email verification, brute-force protection — is a large and risky surface. Relay delegates it entirely to Firebase Authentication. The browser signs in with the Firebase client SDK and receives a short-lived <em>ID token</em>, a signed JWT. Every account API call carries that token as <code>Authorization: Bearer …</code>.</p>
+
+<h2>7.2 Server-side verification</h2>
+<p>The dependency <code>verify_firebase_user</code> in <code>main.py</code> performs the following steps:</p>
+<ol>
+<li>Parse the <code>Authorization</code> header; require the Bearer scheme and a non-empty token, else HTTP 401.</li>
+<li>Call <code>verify_firebase_id_token</code> in the threadpool. That function initialises the Firebase Admin app on first use from the server-only <code>FIREBASE_SERVICE_ACCOUNT_JSON</code> and calls <code>auth.verify_id_token(token, check_revoked=True)</code>.</li>
+<li>Map failures: configuration problems and Firebase outages become HTTP 503 ("Account authentication is temporarily unavailable"), logged server-side without revealing details; invalid or expired tokens become HTTP 401.</li>
+<li>Require a non-empty <code>uid</code> and <code>email</code> in the claims.</li>
+<li>Require <code>email_verified</code> to be true; otherwise HTTP 403 ("Verify your email address before using account features").</li>
+<li>Return the UID and the lower-cased email.</li>
+</ol>
+<p>The <code>check_revoked=True</code> flag makes Firebase confirm that the token's session has not been revoked, trading one extra round trip for immediate effect when a user is disabled or signs out everywhere.</p>
+<div class="callout"><b class="t">Error taxonomy</b><p>The distinction between 401 (the caller's token is wrong), 403 (the token is valid but the account may not proceed) and 503 (the server cannot judge) lets the frontend respond correctly: re-authenticate, show a verification prompt, or retry later.</p></div>
+
+<h2>7.3 From identity to user</h2>
+<p><code>get_or_create_firebase_user</code> turns a verified identity into a <code>User</code> row. <code>_resolve_firebase_user</code> first looks up a <code>firebase_accounts</code> row by UID; if found, it returns the linked user. Otherwise it looks for an existing user with the same email (supporting accounts that existed before Firebase was added), creating one if necessary, and then inserts the Firebase mapping. The function handles the race where two simultaneous first requests try to create the same account, by catching the unique-constraint violation and re-reading. After resolution the owner module is consulted: a suspended account receives HTTP 403 ("This account is suspended. Contact support for help.") on every account endpoint.</p>
+
+<h2>7.4 The account endpoint</h2>
+<p><code>GET /account</code> returns the signed-in user's profile and key summary and is the first call the dashboard makes after login. It also reports whether the user is an owner (by comparing the email with <code>OWNER_EMAILS</code>), which the frontend uses to show or hide the owner entry point. Authorisation always flows from the verified identity, never from an id in the URL: the endpoints derive the user id from the token, and wherever a key id appears in a path (for example revoking a key), the query filters on both the key id <em>and</em> the authenticated user's id. This is the standard defence against broken object-level authorisation (OWASP API1).</p>
+
+<h2>7.5 The frontend session</h2>
+<p><code>frontend/src/lib/account-session.tsx</code> wraps the Firebase client SDK in a React context. It listens for auth-state changes, obtains a fresh ID token before each API call (the SDK refreshes tokens automatically when they near expiry), attaches it to requests and exposes sign-in, sign-up, sign-out and verification-email actions. Pages under <code>/dashboard</code> redirect to <code>/login</code> when no user is present.</p>
+<p>The login page offers sign-in and sign-up modes (the landing page's call to action links to <code>/login?mode=sign-up</code>). Its footnote notes that terms, privacy, refund and support information must be published before paid access is offered, an acknowledgment of the legal prerequisites discussed in Chapter 26.</p>
+
+<h2>7.6 Owner identity</h2>
+<p>There is no separate owner password. The owner signs in at <code>/owner-login</code> with the same Firebase accounts as customers. The dependency <code>verify_owner</code> runs <code>verify_firebase_user</code> and then requires the verified email to be in <code>OWNER_EMAILS</code>; otherwise the response is HTTP 403. With the variable empty, the console is disabled entirely, which is the safe default.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 8</span>API Keys</h1>
+
+<h2>8.1 Key format and generation</h2>
+<p>When a signed-in user creates a key through <code>POST /account/keys</code>, the server generates <code>"gw_" + secrets.token_urlsafe(32)</code>. <code>token_urlsafe(32)</code> draws 32 bytes (256 bits) from the operating system's cryptographically secure generator and encodes them in URL-safe base64, giving a 43-character token. The <code>gw_</code> prefix makes Relay keys recognisable to secret scanners and distinguishes them from provider keys.</p>
+
+<h2>8.2 Storage: hash only</h2>
+<p>The key is hashed with SHA-256 (<code>hash_api_key</code>) and only the 64-hex-character digest is stored in <code>gateway_api_keys.hashed_key</code>. Authentication hashes the presented key and looks up the digest. Because the key has 256 bits of entropy, brute-forcing the digest is infeasible and a salted, deliberately slow hash (the usual choice for passwords) is unnecessary; an unsalted SHA-256 gives constant-time-ish lookup by index.</p>
+<div class="callout"><b class="t">One-time display</b><p>The creation response contains the raw key together with a warning: "Copy this key now. It cannot be shown again." After that response, even the operator cannot recover the key. A lost key is replaced, not retrieved.</p></div>
+
+<h2>8.3 Limits and entitlements</h2>
+<p>Creating a key takes a row lock on the user (<code>SELECT … FOR UPDATE</code>) so that two simultaneous creations cannot both slip under the limit. It counts the user's <em>active, non-demo</em> keys and compares with the limit: ten by default, or the purchased <code>max_active_keys</code> from the enterprise entitlement. If the count has reached the limit the response is HTTP 409 with the limit in the message. The owner can override the limit per user (up to 10,000).</p>
+
+<h2>8.4 Presenting a key</h2>
+<p>Callers may present the key in the <code>x-api-key</code> header or as a Bearer token in <code>Authorization</code>. The dependency <code>verify_api_key</code> accepts either. Supporting Bearer lets OpenAI-style SDKs work unchanged when their <code>base_url</code> points at Relay and their <code>api_key</code> is the Relay key.</p>
+
+<h2>8.5 What authentication checks</h2>
+<table><caption>Table 8.1 — Checks performed by verify_api_key, in order</caption>
+<tr><th style="width:5%">#</th><th style="width:38%">Check</th><th>Result on failure</th></tr>
+<tr><td>1</td><td>A key was presented</td><td>401 "Missing x-api-key header"</td></tr>
+<tr><td>2</td><td>The hash exists and the key is active</td><td>401 "Invalid or inactive Client API Key"</td></tr>
+<tr><td>3</td><td>The owning account is not suspended</td><td>403 "This account is suspended."</td></tr>
+<tr><td>4</td><td>If a demo key, it has not expired</td><td>403 "This demo key has expired."</td></tr>
+<tr><td>5</td><td>The per-minute budget has a free slot</td><td>429 with <code>Retry-After</code>, <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining: 0</code></td></tr>
+</table>
+<p>The dependency returns <code>{client_id, key_name, is_demo}</code>, which handlers use to attribute usage and select the wallet.</p>
+<p>A subtle point: invalid keys and revoked keys return the same 401 message, so an attacker cannot distinguish "never existed" from "was revoked". The rate-limit check happens only for valid keys, so unauthenticated floods cost a hash and an indexed lookup but never write to the rate-limit table.</p>
+
+<h2>8.6 Revocation</h2>
+<p><code>DELETE /account/keys/{key_id}</code> is a soft revoke: it sets <code>is_active = false</code> and returns 204. Before doing so it refuses (HTTP 409) if the key has a pending top-up or an unresolved reservation (<code>pending</code> or <code>pending_usage</code>), because revoking at that moment would make the later settlement impossible to attribute cleanly. The owner console can disable and re-enable any user's keys.</p>
+
+<h2>8.7 Demo keys</h2>
+<p>Demo keys are created by owners (Chapter 18). They look like ordinary keys but have a <code>gateway_demo_keys</code> row. In <code>verify_api_key</code> they receive a lower rate limit (the minimum of 20 per minute and any account override). They may use only <code>/v1/messages</code> with the caller's own Anthropic key. Their spend is bounded by the row's cap (default $5) and expiry (30 days), and at most ten may be active at once.</p>
+
+<h2>8.8 Provider keys are different</h2>
+<p>Relay keys authenticate callers to Relay. Provider keys (for OpenAI, Anthropic, etc.) authenticate Relay to the provider on the customer's behalf and travel in <code>x-provider-api-key</code> on each request. The gateway never writes provider keys to the database or to logs. For model discovery it caches by a SHA-256 hash of the key, so even the in-memory cache does not hold a raw provider key as a dictionary key.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 9</span>The Gateway Request Lifecycle</h1>
+<p>This chapter follows a request from the socket to the response. It is the longest chapter because it is where all the subsystems meet.</p>
+
+<h2>9.1 The two chat endpoints</h2>
+<table><caption>Table 9.1 — Chat endpoints</caption>
+<tr><th style="width:22%"></th><th><code>POST /v1/chat/completions</code></th><th><code>POST /v1/messages</code></th></tr>
+<tr><td>Format</td><td>OpenAI Chat Completions</td><td>Anthropic Messages</td></tr>
+<tr><td>Providers</td><td>openai, gemini, deepseek, groq</td><td>anthropic (customer BYOK)</td></tr>
+<tr><td>Provider key header</td><td>required: <code>x-provider-api-key</code></td><td>required for BYOK; <code>x-provider: anthropic</code></td></tr>
+<tr><td>Demo keys</td><td>rejected with 403</td><td>allowed (Anthropic BYOK only)</td></tr>
+<tr><td>Streaming</td><td>Server-sent events, usage requested via <code>stream_options.include_usage</code></td><td>Server-sent events from Anthropic, usage parsed from events</td></tr>
+<tr><td>Clarification reply</td><td>An assistant message, <code>finish_reason: "stop"</code></td><td>A message with <code>stop_reason: "guardrail_triggered"</code></td></tr>
+</table>
+
+<h2>9.2 Transport guards</h2>
+<p>Before any route code runs, three middlewares apply. The <strong>body-size limiter</strong> rejects any request whose declared <code>Content-Length</code> exceeds <code>MAX_REQUEST_BODY_BYTES</code> (default 2 MiB) and, because the header can lie or be absent in chunked uploads, also counts bytes as they stream in and aborts with HTTP 413 when the total exceeds the limit. Rejection happens before the body is buffered. <strong>CORS</strong> allows only origins in <code>FRONTEND_ORIGINS</code>, methods GET, POST, DELETE and OPTIONS, a fixed list of headers (Authorization, Content-Type, x-api-key, x-provider, x-provider-api-key) and no credentials. The <strong>security-header</strong> middleware adds <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code>, <code>Referrer-Policy: no-referrer</code>, <code>Strict-Transport-Security</code> (one year, include subdomains) and <code>Cache-Control: no-store</code> to every response.</p>
+
+<h2>9.3 Walk-through of /v1/messages</h2>
+<ol>
+<li><strong>Header policy.</strong> A demo key must send <code>x-provider: anthropic</code> and a provider key; a provider key without the Anthropic selector is refused ("BYOK currently supports x-provider: anthropic only"); a provider selector without a key is refused. Each refusal records a failed usage event.</li>
+<li><strong>Body validation.</strong> The JSON body must parse and be an object; <code>messages</code> must be a non-empty list of objects; at least one <code>user</code> message must exist.</li>
+<li><strong>L1 sanitisation.</strong> Every message's content is passed through <code>sanitize_message_content</code>, which masks secrets in both plain strings and the text blocks of multimodal content. This happens to <em>all</em> messages, not just the last.</li>
+<li><strong>Latest user text.</strong> The text of the last user message is extracted; if it is blank, HTTP 400.</li>
+<li><strong>L2 fluff stripping.</strong> If stripping leaves nothing (the message was only pleasantries) a canned reply is returned and a <code>social</code> event with zero tokens recorded.</li>
+<li><strong>Social shortcut.</strong> If the stripped text is a greeting-only or flirt-only message (<code>is_social_only</code>), the optimizer is skipped and the same canned reply is returned.</li>
+<li><strong>Budgeted analysis.</strong> Otherwise <code>analyze_prompt_with_budget</code> runs L3: it reserves optimizer budget, calls Groq to analyse and refine, classifies complexity on the refined text, and settles the budget. HTTP 503 or 429 propagate with a failed usage event.</li>
+<li><strong>Fail closed.</strong> If the analysis did not actually run (no Groq key, timeout, invalid output) and the intent is not social, the request is refused with 503 "Prompt analysis is unavailable; the request was not forwarded."</li>
+<li><strong>L5 guardrail.</strong> Intent <code>clarify</code> returns the analyser's question with <code>stop_reason: "guardrail_triggered"</code> and zero reported usage; the event is stored with outcome <code>clarification</code>.</li>
+<li><strong>Prompt substitution.</strong> The refined text replaces the last user message (preserving non-text blocks).</li>
+<li><strong>L4 routing.</strong> For BYOK the Anthropic model catalogue is fetched with the customer's key and <code>route_anthropic_model</code> chooses a tier model; otherwise the Groq catalogue is fetched with a pooled server key and <code>route_model</code> chooses. Failures return 503 with a reason ("model-list check failed with HTTP 401" and similar).</li>
+<li><strong>Provider selection and policy injection.</strong> The upstream URL and headers are built; for Anthropic the gateway policy is appended to the caller's <code>system</code> field (string or block list); for OpenAI-style providers a system message is inserted after the last existing system or developer message.</li>
+<li><strong>Output-token cap.</strong> <code>max_tokens</code> and <code>max_completion_tokens</code> are mutually exclusive; the requested value is bounded by 8,192.</li>
+<li><strong>Reserve funds.</strong> <code>reserve_wallet_charge</code> holds the worst-case fee. Failure returns 402 (or 429 for a demo key).</li>
+<li><strong>Upstream call.</strong> Non-streaming: a single httpx POST with a 30 s (Messages) or 60 s (completions) timeout. Streaming: a streamed request whose bytes are forwarded to the caller while usage is parsed from the events.</li>
+<li><strong>Settle.</strong> <code>record_usage</code> writes the usage event and settles or releases the reservation.</li>
+<li><strong>Respond.</strong> The provider's body and status are returned with <code>X-Gateway-Optimizer-Input-Tokens</code>, <code>X-Gateway-Optimizer-Output-Tokens</code> and <code>X-Gateway-Billing-Status</code> headers.</li>
+</ol>
+
+<h2>9.4 Differences in /v1/chat/completions</h2>
+<p>The OpenAI-compatible endpoint rejects demo keys outright, requires an <code>x-provider</code> from a fixed set, and uses <code>discover_provider_models</code> plus <code>route_provider_model</code> against the customer's live catalogue rather than a server key. A catalogue fetch that fails with a network error becomes 502 ("Could not fetch the current {provider} model catalog"); a rejected provider key surfaces as 400; "no available tier model" becomes 503. The <code>model</code> field in the request body is ignored and replaced by the routed model.</p>
+
+<h2>9.5 Streaming and usage capture</h2>
+<p>For streams the gateway returns a <code>StreamingResponse</code> of media type <code>text/event-stream</code> and the header <code>X-Gateway-Billing-Status: settlement-pending-until-stream-completion</code>. As bytes arrive the generator splits them into lines, recognises <code>data:</code> lines, parses JSON events and merges any <code>usage</code> object. The bytes themselves are yielded unchanged, so the caller sees exactly the provider's stream. A <code>finally</code> block runs when the stream ends — even on error or client disconnect — and calls <code>record_usage</code> with whatever usage was observed. If no usage was seen the reservation moves to <code>pending_usage</code> rather than being charged an arbitrary amount.</p>
+
+<h2>9.6 Billing status header</h2>
+<table><caption>Table 9.2 — X-Gateway-Billing-Status values</caption>
+<tr><th style="width:36%">Value</th><th>Meaning</th></tr>
+<tr><td><code>charged</code></td><td>Success with complete provider usage; the wallet was debited.</td></tr>
+<tr><td><code>not-charged</code></td><td>Non-2xx upstream status; the hold was released.</td></tr>
+<tr><td><code>pending-usage-reconciliation</code></td><td>Success, but the provider reported no usable token counts.</td></tr>
+<tr><td><code>settlement-pending-until-stream-completion</code></td><td>A stream is in progress.</td></tr>
+</table>
+
+<h2>9.7 Error model</h2>
+<table><caption>Table 9.3 — Gateway status codes</caption>
+<tr><th style="width:8%">Code</th><th>Situation</th></tr>
+<tr><td>400</td><td>Malformed JSON, missing messages, no user message, invalid header combination, both <code>max_tokens</code> fields, non-boolean <code>stream</code>.</td></tr>
+<tr><td>401</td><td>Missing, unknown or revoked Relay key.</td></tr>
+<tr><td>402</td><td>Wallet available balance below the worst-case request cost.</td></tr>
+<tr><td>403</td><td>Suspended account; expired demo key; demo key on the completions endpoint.</td></tr>
+<tr><td>413</td><td>Body over the limit.</td></tr>
+<tr><td>429</td><td>Per-minute rate limit; monthly optimizer budget reached; demo allowance exhausted.</td></tr>
+<tr><td>500</td><td>Gateway misconfiguration (no upstream key for the provider).</td></tr>
+<tr><td>502</td><td>Upstream request failed or catalogue could not be fetched.</td></tr>
+<tr><td>503</td><td>Analysis unavailable, optimizer budget not configured, no routable model.</td></tr>
+</table>
+<p>Upstream provider errors are passed through with the provider's own status code and body, so callers see familiar provider messages, with the billing header showing that nothing was charged.</p>
+
+<h2>9.8 Worked example</h2>
+<p>A developer sends the following request to <code>/v1/chat/completions</code> with <code>x-provider: openai</code>:</p>
+<pre><code>{"messages":[{"role":"user","content":"Hi there! Could you please summarise this email from bob@example.com in two bullet points? Thanks!"}]}</code></pre>
+<ol>
+<li>L1 replaces the address: "…summarise this email from [REDACTED] in two bullet points? Thanks!".</li>
+<li>L2 removes the leading "Hi there!" and "Could you please" (as covered by its patterns) and the trailing "Thanks!".</li>
+<li>L3 sends the remainder to Groq, which returns intent <code>answer</code>, a tidier refined prompt and complexity <code>low</code> (a simple summarisation).</li>
+<li>The routing step lists the customer's OpenAI models, finds a recognisable small-tier model and selects it.</li>
+<li>A system policy message is inserted; the wallet holds the worst-case fee; the call is made; usage is reported as, say, 41 input and 52 output tokens.</li>
+<li>The wallet is charged <code>41 × input_price + 52 × output_price</code> per million, rounded up to a nano; the hold is released; an event and a billable charge record are written.</li>
+</ol>
+</section>

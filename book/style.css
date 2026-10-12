@@ -1,0 +1,89 @@
+@page { size: A4; margin: 24mm 22mm 24mm 22mm;
+  @bottom-center { content: counter(page); font: 9pt Georgia, serif; color: #6b7a8c; }
+  @top-right { content: string(chaptertitle); font: italic 8.5pt Georgia, serif; color: #8896a6; }
+  @top-left { content: "Relay — The Project Book"; font: 8.5pt Georgia, serif; color: #8896a6; }
+}
+@page :first { margin: 0; @bottom-center { content: none; } @top-right { content: none; } @top-left { content: none; } }
+@page cover-less { margin: 0; @bottom-center { content: none; } @top-right { content: none; } @top-left { content: none; } }
+@page code { size: A4; margin: 16mm 12mm 16mm 12mm;
+  @bottom-center { content: counter(page); font: 8pt Georgia, serif; color: #6b7a8c; }
+  @top-left { content: "Relay — Appendix: Source Listings"; font: 8pt Georgia, serif; color: #8896a6; }
+  @top-right { content: string(chaptertitle); font: 8pt Consolas, monospace; color: #8896a6; }
+}
+
+:root { --navy:#0f2540; --teal:#0e7c86; --mint:#e6f6f4; --amber:#fff4dc; --red:#fdeaea; --ink:#1d2733; --mute:#5b6b7c; --line:#d8e0e8; }
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font: 10.8pt/1.58 Georgia, "Times New Roman", serif; color: var(--ink); margin: 0; hyphens: auto; text-align: justify; }
+
+.cover { page: cover-less; height: 297mm; width: 210mm; color: #fff; position: relative; overflow: hidden;
+  background: linear-gradient(155deg, #0f2540 0%, #12465e 55%, #0e7c86 100%); page-break-after: always; text-align: left; }
+.cover .orb1 { position:absolute; right:-60mm; top:-40mm; width:170mm; height:170mm; border-radius:50%; background: radial-gradient(circle, rgba(255,255,255,.16), transparent 68%); }
+.cover .orb2 { position:absolute; left:-50mm; bottom:-60mm; width:150mm; height:150mm; border-radius:50%; background: radial-gradient(circle, rgba(94,234,212,.22), transparent 70%); }
+.cover .inner { position:absolute; left:26mm; right:26mm; top:40mm; }
+.logo { display:flex; align-items:center; gap:4mm; font: 700 22pt "Segoe UI", Arial, sans-serif; }
+.logo .tile { width:14mm; height:14mm; border-radius:3.5mm; background:#fff; color:#0f2540; display:flex; align-items:center; justify-content:center; font-size:24pt; }
+.cover h1 { font: 700 44pt/1.08 "Segoe UI", Arial, sans-serif; margin: 70mm 0 6mm; border:0; padding:0; color:#fff; }
+.cover .sub { font: 300 15pt/1.4 "Segoe UI", Arial, sans-serif; max-width: 140mm; color: #cfe6ea; }
+.cover .meta { position:absolute; left:26mm; bottom:26mm; font: 10pt/1.6 "Segoe UI", Arial, sans-serif; color:#b7d4da; }
+.cover .rule { width: 30mm; height: 1.2mm; background:#5eead4; margin: 0 0 8mm; }
+
+.titlepage { page-break-after: always; text-align: center; padding-top: 70mm; }
+.titlepage h1 { font: 700 30pt "Segoe UI", Arial, sans-serif; color: var(--navy); border: 0; margin: 0 0 4mm; }
+.titlepage p { font: 12pt "Segoe UI", Arial, sans-serif; color: var(--mute); text-align: center; }
+
+.frontmatter h1 { string-set: chaptertitle content(); }
+h1, h2, h3, h4, .sans { font-family: "Segoe UI", Calibri, Arial, sans-serif; text-align: left; }
+h1 { font-size: 26pt; color: var(--navy); margin: 0 0 8mm; padding-bottom: 4mm; border-bottom: 3px solid var(--teal); line-height:1.15; string-set: chaptertitle content(); }
+h1 .num { display:block; font-size: 11pt; letter-spacing: .22em; text-transform: uppercase; color: var(--teal); margin-bottom: 3mm; }
+h2 { font-size: 15pt; color: var(--navy); margin: 9mm 0 3mm; break-after: avoid; }
+h3 { font-size: 12pt; color: var(--teal); margin: 6mm 0 2mm; break-after: avoid; }
+h4 { font-size: 10.5pt; color: var(--navy); margin: 4mm 0 1mm; break-after: avoid; }
+.chapter { break-before: page; }
+.part { break-before: page; height: 240mm; display:flex; flex-direction:column; justify-content:center; text-align:left; }
+.part h1 { font-size: 40pt; border:0; color: var(--teal); string-set: chaptertitle content(); }
+.part p { font: 13pt/1.5 "Segoe UI", Arial, sans-serif; color: var(--mute); max-width: 120mm; text-align:left; }
+p { margin: 0 0 3mm; orphans: 3; widows: 3; }
+ul, ol { margin: 0 0 3mm 6mm; padding-left: 5mm; } li { margin-bottom: 1.2mm; }
+a { color: var(--teal); text-decoration: none; }
+code { font: 9pt Consolas, "Courier New", monospace; background: #eef3f7; padding: 0 1.2mm; border-radius: 1mm; color:#0b3b52; }
+pre { font: 8pt/1.4 Consolas, "Courier New", monospace; background: #0f2540; color: #e6eef6; padding: 4mm; border-radius: 2.5mm; white-space: pre-wrap; word-break: break-word; text-align:left; margin: 3mm 0 4mm; break-inside: avoid; }
+pre code { background: none; color: inherit; padding: 0; font-size: inherit; }
+table { border-collapse: collapse; width: 100%; margin: 3mm 0 5mm; font: 9pt/1.4 "Segoe UI", Calibri, Arial, sans-serif; text-align: left; }
+th { background: var(--navy); color: #fff; padding: 2mm 2.5mm; font-weight: 600; }
+td { padding: 1.8mm 2.5mm; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:nth-child(even) td { background: #f6f9fb; }
+tr { break-inside: avoid; }
+caption { caption-side: bottom; font: italic 8.5pt Georgia, serif; color: var(--mute); padding-top: 1.5mm; text-align:left; }
+.callout { border-left: 1.4mm solid var(--teal); background: var(--mint); padding: 3mm 4mm; margin: 4mm 0; border-radius: 0 2mm 2mm 0; break-inside: avoid; font-size: 10pt; }
+.callout b.t { display:block; font: 700 8.5pt "Segoe UI", Arial, sans-serif; letter-spacing:.12em; text-transform:uppercase; color: var(--teal); margin-bottom: 1mm; }
+.callout.warn { border-color:#d99a1a; background: var(--amber); } .callout.warn b.t { color:#a06a00; }
+.callout.risk { border-color:#c0392b; background: var(--red); } .callout.risk b.t { color:#a02a1f; }
+.callout p:last-child { margin-bottom: 0; }
+.figure { margin: 5mm 0; break-inside: avoid; text-align:center; }
+.figure .cap { font: italic 8.5pt Georgia, serif; color: var(--mute); margin-top: 1.5mm; text-align:center; }
+.box-diagram { display:flex; flex-wrap:wrap; gap:3mm; justify-content:center; align-items:stretch; font: 9pt "Segoe UI", Arial, sans-serif; }
+.node { border:1.5px solid var(--teal); background:#fff; border-radius:2.5mm; padding:2.5mm 3.5mm; min-width: 34mm; text-align:center; }
+.node b { display:block; color: var(--navy); } .node small { color: var(--mute); }
+.node.dark { background: var(--navy); color:#fff; border-color: var(--navy);} .node.dark b { color:#fff;} .node.dark small{ color:#b7d4da;}
+.arrow { align-self:center; color: var(--teal); font-size: 14pt; }
+.stack { display:flex; flex-direction:column; gap:2mm; align-items:center; font: 9pt "Segoe UI", Arial, sans-serif; }
+.stack .node { width: 100%; max-width: 120mm; }
+.stack .down { color: var(--teal); font-size: 12pt; line-height: .8; }
+.kpi { display:flex; gap:3mm; margin: 4mm 0; }
+.kpi div { flex:1; background:#f2f7fa; border:1px solid var(--line); border-radius:2.5mm; padding:3mm; text-align:center; font: 8.5pt "Segoe UI", Arial, sans-serif; color: var(--mute); }
+.kpi strong { display:block; font-size: 17pt; color: var(--teal); }
+.toc h1 { border-color: var(--teal); }
+.toc .e { display:flex; align-items:baseline; font: 10pt/1.9 "Segoe UI", Arial, sans-serif; text-align:left; }
+.toc .e .t { white-space: nowrap; }
+.toc .e .d { flex:1; border-bottom: 1px dotted #9fb0bf; margin: 0 2mm; transform: translateY(-1mm); }
+.toc .e.l1 { font-weight: 700; color: var(--navy); margin-top: 2mm; }
+.toc .e.l2 { padding-left: 7mm; color: var(--ink); font-size: 9pt; line-height:1.65; }
+.toc .e.part { color: var(--teal); font-size: 9pt; letter-spacing:.14em; text-transform: uppercase; margin-top: 5mm; }
+.quote { font-style: italic; color: var(--navy); border-left: 1mm solid #5eead4; padding-left: 4mm; margin: 4mm 0; }
+
+.src { page: code; break-before: page; }
+.src h2 { font-size: 12pt; margin: 0 0 3mm; string-set: chaptertitle content(); }
+.src pre { font: 6.9pt/1.32 Consolas, "Courier New", monospace; background: #f7f9fb; color: #1d2733; border: 1px solid var(--line); padding: 2mm 2.5mm; border-radius: 1.5mm; white-space: pre-wrap; word-break: break-all; margin:0; break-inside: auto; }
+.src pre .ln { color: #9aa8b5; user-select: none; }
+.src pre .k { color:#0b5fa5; } .src pre .s { color:#a3410f; } .src pre .c { color:#6a8a6e; font-style: italic; } .src pre .f { color:#7a2ea8; }

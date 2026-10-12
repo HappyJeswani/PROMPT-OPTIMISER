@@ -1,0 +1,201 @@
+<section class="part"><h1>Part IV<br>Assurance</h1><p>Security analysis, testing, deployment, scalability, limitations and the road to launch.</p></section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 21</span>Security Analysis</h1>
+
+<h2>21.1 Assets and trust boundaries</h2>
+<table><caption>Table 21.1 — Assets</caption>
+<tr><th style="width:28%">Asset</th><th>Why it matters</th></tr>
+<tr><td>Relay API keys</td><td>Grant spending from a customer's wallet.</td></tr>
+<tr><td>Provider keys in transit</td><td>Grant spending at the customer's provider.</td></tr>
+<tr><td>Wallet balances and ledger</td><td>Represent customer money.</td></tr>
+<tr><td>Server secrets</td><td>Groq keys, Paddle API and webhook secrets, Firebase service account, database URL.</td></tr>
+<tr><td>Owner privileges</td><td>Can credit, debit and suspend.</td></tr>
+<tr><td>Prompt contents</td><td>May contain confidential data; processed but not stored.</td></tr>
+</table>
+<div class="figure"><div class="stack"><div class="box-diagram"><div class="node"><b>Browser / SDK client</b><small>untrusted</small></div><div class="node dark"><b>Relay backend</b><small>trust boundary</small></div><div class="node"><b>Firebase · Paddle · Groq · LLM providers</b><small>third-party services</small></div></div></div><div class="cap">Figure 21.1 — Trust boundaries.</div></div>
+
+<h2>21.2 Controls implemented</h2>
+<table><caption>Table 21.2 — Security controls found in the code</caption>
+<tr><th style="width:30%">Control</th><th>Detail</th></tr>
+<tr><td>Hashed key storage</td><td>SHA-256 digest only; 256-bit random keys; one-time display.</td></tr>
+<tr><td>Identity delegation</td><td>Firebase ID tokens verified with revocation checks; email verification required.</td></tr>
+<tr><td>Object-level authorisation</td><td>Queries filter by authenticated user id.</td></tr>
+<tr><td>Owner allow-list</td><td>Email list; empty disables.</td></tr>
+<tr><td>Strict input validation</td><td>Pydantic <code>extra="forbid"</code>, bounded lengths and numeric ranges.</td></tr>
+<tr><td>Body-size limit</td><td>2 MiB default; enforced on streamed bytes.</td></tr>
+<tr><td>Security headers</td><td>nosniff, DENY framing, no-referrer, HSTS, no-store.</td></tr>
+<tr><td>CORS allow-list</td><td>No credentials; fixed methods and headers.</td></tr>
+<tr><td>Webhook integrity</td><td>HMAC-SHA256, 5-minute tolerance, constant-time comparison, idempotency, amount/price/currency validation.</td></tr>
+<tr><td>Race-safe money</td><td>Conditional single-statement updates and row locks.</td></tr>
+<tr><td>Fail-closed design</td><td>Missing optimizer configuration or failed analysis blocks forwarding.</td></tr>
+<tr><td>Secret masking</td><td>Eleven patterns applied before any LLM sees text.</td></tr>
+<tr><td>Hidden docs</td><td>OpenAPI UI disabled unless requested.</td></tr>
+<tr><td>Safe logging</td><td>Bounded error summaries; no keys written.</td></tr>
+<tr><td>Cost ceilings</td><td>Rate limit, wallet, optimizer budget, demo caps.</td></tr>
+<tr><td>Audit trail</td><td>Owner actions recorded.</td></tr>
+<tr><td>Configuration validation</td><td>Production requires a database URL; Paddle key prefix must match environment.</td></tr>
+</table>
+
+<h2>21.3 STRIDE threat model</h2>
+<table><caption>Table 21.3 — STRIDE</caption>
+<tr><th style="width:14%">Threat</th><th style="width:34%">Example</th><th>Mitigation / residual risk</th></tr>
+<tr><td>Spoofing</td><td>Using a stolen Relay key or forged Firebase token.</td><td>Tokens verified server-side; keys revocable. Residual: a leaked key is valid until revoked; no IP binding.</td></tr>
+<tr><td>Tampering</td><td>Altering the checkout amount; forging a webhook.</td><td>Server creates the transaction; webhook signed and cross-checked. Residual: depends on secrecy of the webhook secret.</td></tr>
+<tr><td>Repudiation</td><td>Owner denies a balance change.</td><td>Audit log and ledger. Residual: the log is in the same database as the data it protects.</td></tr>
+<tr><td>Information disclosure</td><td>Key leakage via logs; prompt leakage.</td><td>Hash-only storage; no content persistence; masking. Residual: prompts transit Groq and the chosen provider.</td></tr>
+<tr><td>Denial of service</td><td>Flooding endpoints.</td><td>Rate limit, body cap, budget caps. Residual: no IP limiter on unauthenticated routes; free-tier capacity is small.</td></tr>
+<tr><td>Elevation of privilege</td><td>Customer reaching owner routes; IDOR.</td><td>Allow-list; user-scoped queries. Residual: an owner's Firebase account compromise grants console access — enable multi-factor authentication.</td></tr>
+</table>
+
+<h2>21.4 OWASP API Top 10 mapping</h2>
+<table><caption>Table 21.4 — Mapping to OWASP API Security Top 10 (2023)</caption>
+<tr><th style="width:36%">Risk</th><th>Status</th></tr>
+<tr><td>API1 Broken object-level authorisation</td><td>Mitigated: ownership filters.</td></tr>
+<tr><td>API2 Broken authentication</td><td>Mitigated: Firebase and hashed keys; no password handling.</td></tr>
+<tr><td>API3 Broken object property-level authorisation</td><td>Mitigated: <code>extra="forbid"</code> models, explicit response shapes.</td></tr>
+<tr><td>API4 Unrestricted resource consumption</td><td>Mitigated: limits and budgets.</td></tr>
+<tr><td>API5 Broken function-level authorisation</td><td>Mitigated: owner dependency on every console route.</td></tr>
+<tr><td>API6 Unrestricted access to sensitive business flows</td><td>Partly: top-up bounds and plan checks; no anti-automation for sign-ups.</td></tr>
+<tr><td>API7 Server-side request forgery</td><td>Low: upstream URLs are fixed constants; checkout URL is validated.</td></tr>
+<tr><td>API8 Security misconfiguration</td><td>Mitigated: headers, CORS, hidden docs; requires correct environment.</td></tr>
+<tr><td>API9 Improper inventory management</td><td>Mitigated: single deployment; Appendix B lists every route.</td></tr>
+<tr><td>API10 Unsafe consumption of APIs</td><td>Mitigated: upstream JSON parsed defensively; timeouts.</td></tr>
+</table>
+
+<h2>21.5 Prompt-injection and LLM-specific risks</h2>
+<p>The analyser LLM is a new component with a new attack surface; see Section 10.4. Output is schema-constrained and size-bounded, the user remains the party whose key funds the final call, and clarification responses are returned verbatim from the analyser — a theoretical channel for an attacker-influenced string back to the same attacker, but not to other users.</p>
+
+<h2>21.6 Recommendations</h2>
+<ol>
+<li>Require multi-factor authentication on owner Firebase accounts.</li>
+<li>Add an IP-based limiter or a WAF in front of the service.</li>
+<li>Introduce migrations before changing any table in production.</li>
+<li>Add webhook handling for refunds, chargebacks and adjusted transactions.</li>
+<li>Rotate secrets on a schedule and document the procedure.</li>
+<li>Run dependency scanning (pip-audit, npm audit) in CI.</li>
+<li>Commission an external penetration test before accepting live payments.</li>
+<li>Consider storing keys with a keyed hash (HMAC with a server pepper) so a database leak alone is even less useful.</li>
+</ol>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 22</span>Testing and Evaluation</h1>
+<h2>22.1 Automated tests</h2>
+<table><caption>Table 22.1 — Test suites</caption>
+<tr><th style="width:30%">File</th><th style="width:14%">Tests</th><th>Focus</th></tr>
+<tr><td><code>tests/test_gateway.py</code></td><td>55</td><td>Authentication, keys, rate limits, wallet reservation and settlement, Paddle webhook validation, chat endpoints, streaming, account endpoints.</td></tr>
+<tr><td><code>tests/test_pipeline.py</code></td><td>38</td><td>Masking, fluff stripping, analyser parsing and fallback, provider detection, routing and catalogue handling.</td></tr>
+<tr><td><code>tests/test_owner.py</code></td><td>21</td><td>Owner authorisation, suspension, adjustments, limits, CSV, audit, demo keys.</td></tr>
+<tr><td><code>tests/test_evaluation.py</code></td><td>13</td><td>The routing evaluation harness itself.</td></tr>
+<tr><td><code>tests/test_database.py</code></td><td>4</td><td>Database URL handling and production guard.</td></tr>
+</table>
+<p>The full list of 131 tests appears in Appendix D, generated directly from the source. Tests run against an isolated SQLite database with upstream providers replaced by fakes, so they cost nothing and need no network.</p>
+<h2>22.2 What the tests protect</h2>
+<p>The most valuable cases are the adversarial ones: webhook with a bad signature, stale timestamp, wrong amount, duplicate delivery; wallet with insufficient funds; revoked-while-pending keys; and over-limit key creation. These encode the invariants of Chapters 13 and 14 as executable specifications.</p>
+<h2>22.3 Routing evaluation harness</h2>
+<p><code>evals/run_model_routing_eval.py</code> measures whether the classifier's tiers make sense. Cases in <code>model_routing_cases.json</code> carry an <code>id</code>, a <code>prompt</code>, an <code>expected_tier</code> and <code>review_criteria</code>. An offline mode checks the tier decisions; a live mode (opt-in, because it spends real money) sends cases through a deployed gateway using <code>GATEWAY_EVAL_URL</code>, <code>GATEWAY_EVAL_API_KEY</code> and <code>GATEWAY_EVAL_PROVIDER_API_KEY</code>, and reports tier agreement, token use and estimated cost to support the claim that routing saves money without hurting quality.</p>
+<h2>22.4 Gaps</h2>
+<p>There is no continuous-integration configuration documented in the repository; load testing has not been performed; and frontend end-to-end tests are absent. The routing set is small (tens of cases) and should be grown before drawing statistical conclusions.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 23</span>Deployment and Operations</h1>
+<h2>23.1 Topology</h2>
+<div class="figure"><div class="stack"><div class="box-diagram"><div class="node"><b>Vercel</b><small>Next.js frontend</small></div><div class="node dark"><b>Render</b><small>FastAPI backend (render.yaml)</small></div><div class="node"><b>Managed PostgreSQL</b><small>DATABASE_URL</small></div></div></div><div class="cap">Figure 23.1 — Free-tier deployment.</div></div>
+<p>The backend runs on Render according to <code>render.yaml</code>, the frontend on Vercel. A hosted PostgreSQL database holds state. <code>DEPLOYMENT.md</code> walks through creating the database, setting variables, creating a first key in the hosted database, deploying the frontend, measuring routing quality and cost, using Claude CLI with BYOK, and enabling the owner console.</p>
+<h2>23.2 Configuration</h2>
+<p>All configuration is environment-driven (Appendix C lists every variable found in the source). Secrets belong in the host's secret store, not in the repository; <code>.env.example</code> documents the names without values, and a local <code>.env</code> is for development only.</p>
+<h2>23.3 Go-live checklist</h2>
+<ol>
+<li>Set <code>APP_ENV=production</code> and a PostgreSQL <code>DATABASE_URL</code>.</li>
+<li>Set <code>FRONTEND_ORIGINS</code> to the exact frontend origin(s).</li>
+<li>Set Firebase service account JSON and the frontend's public Firebase config.</li>
+<li>Set service and optimizer prices and budget.</li>
+<li>Set Paddle variables; test in the sandbox with a real webhook URL.</li>
+<li>Set <code>OWNER_EMAILS</code> and enable MFA on those accounts.</li>
+<li>Leave <code>EXPOSE_API_DOCS</code> unset.</li>
+<li>Run the test suite and the offline evaluation.</li>
+</ol>
+<h2>23.4 Free-tier considerations</h2>
+<p>Free instances sleep when idle, producing cold-start latency on the first request; free databases may be time-limited or size-limited. These are acceptable for validation and unacceptable for a paid service with an uptime expectation.</p>
+<h2>23.5 Operating the service</h2>
+<ul>
+<li><strong>Monitoring:</strong> watch HTTP 5xx rates, 402/429 counts, webhook 503s and the optimizer budget's spent fraction.</li>
+<li><strong>Backups:</strong> enable automated database backups; the ledger is the system of record for money.</li>
+<li><strong>Incident response:</strong> to contain a leaked key, disable it from the dashboard or owner console; to contain a leaked platform secret, rotate it at the host and redeploy.</li>
+<li><strong>Reconciliation:</strong> periodically compare Paddle's transaction list with <code>paddle_top_ups</code> and wallet totals with ledger sums.</li>
+</ul>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 24</span>Performance and Scalability</h1>
+<h2>24.1 Latency anatomy</h2>
+<table><caption>Table 24.1 — Added latency of a gateway call</caption>
+<tr><th style="width:36%">Step</th><th>Typical order of magnitude</th></tr>
+<tr><td>Authentication (hash, indexed lookup, rate-limit upsert)</td><td>a few ms</td></tr>
+<tr><td>L1/L2 regular expressions</td><td>under 1 ms</td></tr>
+<tr><td>L3 analysis (Groq call) + complexity call</td><td>hundreds of ms; bounded at 8 s each</td></tr>
+<tr><td>Catalogue lookup (cached 300 s)</td><td>0 ms hit; up to 5 s miss</td></tr>
+<tr><td>Reservation and settlement (two DB transactions)</td><td>a few ms each</td></tr>
+</table>
+<p>The dominant overhead is the analysis call; it is the price paid for refinement and routing and should be weighed against savings on the provider call. Streaming responses add no buffering: bytes are forwarded as they arrive.</p>
+<h2>24.2 Scaling</h2>
+<p>Application state is in the database, so the service scales horizontally. Pressure points: database connections (pool size), hot wallet rows (a single account's concurrent requests serialise on its row lock), and the single-row monthly optimizer budget (every analysis updates one row). For very high volume the budget row could be sharded; for per-account contention, reservations could be batched.</p>
+<h2>24.3 Cost model</h2>
+<p>Operator cost per request is the optimizer fee (roughly $0.0001 at example prices) plus hosting; revenue per request is the service fee on provider tokens. Because the service fee is a per-token price, revenue scales with usage while hosting is largely fixed.</p>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 25</span>Limitations, Risks and Ethics</h1>
+<h2>25.1 Technical limitations</h2>
+<ul>
+<li>Pattern-based masking misses unstructured sensitive data.</li>
+<li>Prompt refinement by an LLM can alter meaning subtly; clients needing byte-exact prompts should not route through L3.</li>
+<li>The OpenAI-compatible path does not support every provider-specific parameter; unknown parameters are forwarded as supplied only where the code passes them.</li>
+<li>Anthropic BYOK is the only Messages-endpoint provider.</li>
+<li>No automatic refunds, invoices or tax documents beyond Paddle's.</li>
+<li>No schema migrations.</li>
+<li>Streaming settlement depends on the provider emitting a usage object.</li>
+</ul>
+<h2>25.2 Business risks</h2>
+<ul>
+<li>Provider pricing and model naming change frequently; heuristics need maintenance.</li>
+<li>Providers may offer built-in routing, reducing differentiation.</li>
+<li>Reliance on Groq for analysis creates a dependency on one vendor; fail-closed means a Groq outage halts non-social traffic.</li>
+</ul>
+<h2>25.3 Ethical and legal considerations</h2>
+<ul>
+<li><strong>Transparency.</strong> Users should know that prompts are rewritten and sent to a third-party analyser; the terms and privacy policy must say so.</li>
+<li><strong>Privacy.</strong> Prompt text is not stored by Relay, but it is processed by Groq and the provider; data-processing agreements and regional rules (GDPR, CCPA) need review.</li>
+<li><strong>Fair billing.</strong> Rounding up and worst-case reservations favour the operator; displaying both clearly protects trust.</li>
+<li><strong>Honesty in marketing.</strong> The simulated preview is labelled; savings claims should cite the evaluation, not estimates.</li>
+<li><strong>Content.</strong> The social-only shortcut declines flirtatious banter; this is a product choice, not a safety filter, and should not be advertised as moderation.</li>
+</ul>
+</section>
+
+<section class="chapter">
+<h1><span class="num">Chapter 26</span>Launch Readiness and Roadmap</h1>
+<h2>26.1 Readiness assessment</h2>
+<table><caption>Table 26.1 — Readiness</caption>
+<tr><th style="width:36%">Area</th><th style="width:16%">Status</th><th>Note</th></tr>
+<tr><td>Core gateway and pipeline</td><td>Ready</td><td>Tested; fail-closed behaviour.</td></tr>
+<tr><td>Wallet and ledger</td><td>Ready</td><td>Atomic updates; add reconciliation job.</td></tr>
+<tr><td>Paddle sandbox flow</td><td>Ready</td><td>Live mode needs approval and live credentials.</td></tr>
+<tr><td>Owner console</td><td>Ready</td><td>Enable MFA.</td></tr>
+<tr><td>Legal pages (terms, privacy, refunds, support)</td><td>Missing</td><td>Required by Paddle and by law before live payments.</td></tr>
+<tr><td>Migrations</td><td>Missing</td><td>Adopt Alembic.</td></tr>
+<tr><td>Refund/chargeback handling</td><td>Missing</td><td>Handle <code>adjustment.*</code> events.</td></tr>
+<tr><td>Monitoring and alerts</td><td>Missing</td><td>Add error tracking and uptime checks.</td></tr>
+<tr><td>CI pipeline</td><td>Missing</td><td>Run tests and scanners on every push.</td></tr>
+<tr><td>Paid hosting</td><td>Pending</td><td>Free tier is not an SLA.</td></tr>
+</table>
+<h2>26.2 Roadmap</h2>
+<ol>
+<li><strong>Near term:</strong> legal pages, CI, migrations, owner MFA, uptime monitoring.</li>
+<li><strong>Next:</strong> refund and dispute handling, IP rate limiting, expanded evaluation set, email receipts.</li>
+<li><strong>Later:</strong> team accounts with roles, per-key budgets, additional providers on the Messages endpoint, prompt-caching awareness, exportable reports, an SDK.</li>
+</ol>
+<h2>26.3 Conclusion</h2>
+<p>Relay combines a prompt-optimising pipeline, per-request model routing and a carefully engineered prepaid wallet in a compact codebase. Its strongest properties are structural: money moves only through atomic, auditable operations; every cost has a ceiling; and uncertain situations fail closed. Its weakest points are operational — legal readiness, monitoring and automation — and are tractable. Closing the items above would turn a well-built prototype into a service suitable for paying customers.</p>
+</section>
