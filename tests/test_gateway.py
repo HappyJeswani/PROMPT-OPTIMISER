@@ -149,6 +149,11 @@ class GatewayIntegrationTests(unittest.TestCase):
         )
         self.wallet_reserve_mock = self.wallet_reserve_patch.start()
         self.addCleanup(self.wallet_reserve_patch.stop)
+        self.funded_patch = patch.object(
+            main, "account_has_spendable_balance", return_value=True
+        )
+        self.funded_patch.start()
+        self.addCleanup(self.funded_patch.stop)
         self.optimizer_reserve_patch = patch.object(
             main,
             "reserve_optimizer_budget",
@@ -782,6 +787,46 @@ class AnalyticsEndpointTests(unittest.TestCase):
         )
         self.assertEqual(data["models"], [{"model": "openai/gpt-oss-20b", "requests": 2}])
 
+    def test_unfunded_account_cannot_spend_server_optimizer_budget(self):
+        with patch.object(main, "analyze_prompt") as analyze, patch.object(
+            main, "reserve_optimizer_budget"
+        ) as reserve:
+            for path, provider in (
+                ("/v1/chat/completions", "groq"),
+                ("/v1/messages", "anthropic"),
+            ):
+                response = self.client.post(
+                    path,
+                    headers={
+                        "x-provider": provider,
+                        "x-provider-api-key": "test-provider-key",
+                    },
+                    json={
+                        "messages": [
+                            {"role": "user", "content": "Summarize this text."}
+                        ]
+                    },
+                )
+                self.assertEqual(response.status_code, 402, response.text)
+                self.assertIn("prepaid credit", response.json()["detail"])
+        analyze.assert_not_called()
+        reserve.assert_not_called()
+
+    def test_account_spendable_balance_reflects_wallet_and_reservations(self):
+        self.assertFalse(main.account_has_spendable_balance(self.api_key_id))
+        session = self.session_factory()
+        wallet = session.query(GatewayAccountWallet).filter_by(
+            user_id=self.user_id
+        ).one()
+        wallet.balance_nanos = 1_000_000
+        wallet.reserved_nanos = 1_000_000
+        session.commit()
+        self.assertFalse(main.account_has_spendable_balance(self.api_key_id))
+        wallet.reserved_nanos = 0
+        session.commit()
+        session.close()
+        self.assertTrue(main.account_has_spendable_balance(self.api_key_id))
+
     def test_analytics_rejects_unsupported_period(self):
         response = self.client.get("/analytics?days=14")
         self.assertEqual(response.status_code, 400)
@@ -930,7 +975,9 @@ class AnalyticsEndpointTests(unittest.TestCase):
         self,
     ):
         FakeAsyncClient.captured_request = None
-        with patch.object(main, "reserve_optimizer_budget", return_value=None):
+        with patch.object(main, "reserve_optimizer_budget", return_value=None), patch.object(
+            main, "account_has_spendable_balance", return_value=True
+        ):
             response = self.client.post(
                 "/v1/chat/completions",
                 headers={

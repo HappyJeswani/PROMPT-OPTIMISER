@@ -199,6 +199,42 @@ class PaddleConfigurationError(RuntimeError):
     pass
 
 
+def account_has_spendable_balance(api_key_id: int) -> bool:
+    """True when the key's account wallet has unreserved credit.
+
+    Called before any server-paid analysis so unfunded (free) accounts cannot
+    consume the gateway's own Groq budget.
+    """
+    db = SessionLocal()
+    try:
+        user_id = (
+            db.query(GatewayAPIKey.user_id)
+            .filter(GatewayAPIKey.id == api_key_id)
+            .scalar()
+        )
+        if user_id is None:
+            return False
+        wallet = _get_or_create_account_wallet(db, user_id)
+        spendable = wallet.balance_nanos - wallet.reserved_nanos > 0
+        db.commit()
+        return spendable
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def require_funded_account(auth: dict) -> None:
+    if auth.get("is_demo") or account_has_spendable_balance(auth["client_id"]):
+        return
+    record_usage(auth["client_id"], "failed", 402)
+    raise HTTPException(
+        status_code=402,
+        detail="Add prepaid credit on the Billing page before sending requests.",
+    )
+
+
 class CreateAPIKeyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2824,6 +2860,7 @@ async def openai_compatible_chat_endpoint(
         )
         return response_body
 
+    require_funded_account(auth)
     try:
         analysis = await analyze_prompt_with_budget(cleaned_prompt)
     except HTTPException as exc:
@@ -3212,6 +3249,7 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             "analyzed": False,
         }
     else:
+        require_funded_account(auth)
         try:
             analysis = await analyze_prompt_with_budget(l2_text)
         except HTTPException as exc:
