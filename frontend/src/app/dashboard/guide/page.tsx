@@ -14,7 +14,7 @@ import {
 
 export default function GuidePage() {
   const [language, setLanguage] = useState<SnippetLanguage>("curl");
-  const [provider, setProvider] = useState<SnippetProvider>("groq");
+  const [provider, setProvider] = useState<SnippetProvider>("anthropic");
   const [notice, setNotice] = useState("");
   const snippet = buildSnippet(language, provider, API_BASE);
 
@@ -32,7 +32,7 @@ export default function GuidePage() {
 
     <section className="account-panel">
       <div className="account-panel-heading"><div><div className="eyebrow">HOW IT WORKS</div><h2>Relay sits between your app and the AI provider</h2></div></div>
-      <p className="account-muted">Your app sends a normal chat request to Relay. Relay trims and optimizes the prompt, picks a suitably sized model, forwards the request to the provider with <strong>your own provider key</strong>, and returns the answer. You use two keys: a <strong>Relay key</strong> (identifies your account and spends prepaid credit) and a <strong>provider key</strong> (from OpenAI, Gemini, DeepSeek or Groq).</p>
+      <p className="account-muted">Your app sends a normal chat request to Relay. Relay trims and optimizes the prompt, picks a suitably sized model, forwards the request to the provider with <strong>your own provider key</strong>, and returns the answer. You use two keys: a <strong>Relay key</strong> (identifies your account and spends prepaid credit) and a <strong>provider key</strong> (from Anthropic, OpenAI, Gemini, DeepSeek or Groq).</p>
     </section>
 
     <section className="account-panel">
@@ -40,7 +40,7 @@ export default function GuidePage() {
       <ol className="account-muted" style={{ lineHeight: 1.8, paddingLeft: "1.25rem" }}>
         <li><strong>Create a Relay key.</strong> Open <Link href="/dashboard/keys">API keys</Link>, create a key and copy it immediately. It is shown only once.</li>
         <li><strong>Add credit.</strong> Open <Link href="/dashboard/billing">Billing</Link> and buy prepaid credit. Requests are blocked at $0 and there is no overage billing.</li>
-        <li><strong>Get a provider key.</strong> Create an API key with Groq, OpenAI, Gemini or DeepSeek.</li>
+        <li><strong>Get a provider key.</strong> Create an API key with Anthropic, Groq, OpenAI, Gemini or DeepSeek.</li>
         <li><strong>Store both keys as environment variables.</strong> Use <code>RELAY_API_KEY</code> and <code>PROVIDER_API_KEY</code>. Never put them in browser code, screenshots or a public repository.</li>
         <li><strong>Send a request</strong> using the generator below, then check <Link href="/dashboard/analytics">Analytics</Link> to see usage and savings.</li>
       </ol>
@@ -60,10 +60,10 @@ export default function GuidePage() {
       <div className="account-panel-heading"><div><div className="eyebrow">HEADERS</div><h2>Reference</h2></div></div>
       <div className="table-scroll"><table className="data-table"><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody>
         <tr><td><code>x-api-key</code></td><td>Your Relay gateway key</td></tr>
-        <tr><td><code>x-provider</code></td><td>openai, gemini, deepseek or groq</td></tr>
+        <tr><td><code>x-provider</code></td><td>anthropic, openai, gemini, deepseek or groq</td></tr>
         <tr><td><code>x-provider-api-key</code></td><td>Your key from that provider</td></tr>
       </tbody></table></div>
-      <p className="account-muted">Endpoint: <code>POST {API_BASE}/v1/chat/completions</code>. For Anthropic Messages clients use <code>POST {API_BASE}/v1/messages</code>.</p>
+      <p className="account-muted">Endpoints: <code>POST {API_BASE}/v1/messages</code> for Anthropic, <code>POST {API_BASE}/v1/chat/completions</code> for OpenAI, Gemini, DeepSeek and Groq.</p>
     </section>
 
     <section className="account-panel">

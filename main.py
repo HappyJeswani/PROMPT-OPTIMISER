@@ -2767,12 +2767,6 @@ async def openai_compatible_chat_endpoint(
     request: Request,
     auth: dict = Depends(verify_api_key),
 ):
-    if auth.get("is_demo"):
-        record_usage(auth["client_id"], "failed", 403)
-        raise HTTPException(
-            status_code=403,
-            detail="Demo keys support Anthropic Messages requests at /v1/messages only.",
-        )
     provider = request.headers.get("x-provider", "").strip().lower()
     provider_api_key = request.headers.get("x-provider-api-key", "").strip()
     endpoint = OPENAI_COMPATIBLE_CHAT_ENDPOINTS.get(provider)
