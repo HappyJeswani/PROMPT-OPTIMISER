@@ -408,7 +408,16 @@ def analyze_prompt(text: str) -> dict:
             "output_tokens": total_output_tokens,
         }
     except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
-        logger.warning("Prompt analysis unavailable; using pass-through (%s)", type(exc).__name__)
+        upstream_status = (
+            exc.response.status_code
+            if isinstance(exc, requests.RequestException) and exc.response is not None
+            else "unavailable"
+        )
+        logger.warning(
+            "Prompt analysis unavailable; using pass-through (%s, upstream HTTP %s)",
+            type(exc).__name__,
+            upstream_status,
+        )
         return fallback
 
 
