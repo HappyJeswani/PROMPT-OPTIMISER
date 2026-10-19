@@ -413,10 +413,22 @@ def analyze_prompt(text: str) -> dict:
             if isinstance(exc, requests.RequestException) and exc.response is not None
             else "unavailable"
         )
+        upstream_message = ""
+        if isinstance(exc, requests.RequestException) and exc.response is not None:
+            try:
+                error_body = exc.response.json()
+            except ValueError:
+                error_body = {}
+            if isinstance(error_body, dict):
+                error = error_body.get("error")
+                if isinstance(error, dict) and isinstance(error.get("message"), str):
+                    upstream_message = error["message"][:300]
         logger.warning(
-            "Prompt analysis unavailable; using pass-through (%s, upstream HTTP %s)",
+            "Prompt analysis unavailable; using pass-through "
+            "(%s, upstream HTTP %s, %s)",
             type(exc).__name__,
             upstream_status,
+            upstream_message,
         )
         return fallback
 
