@@ -218,7 +218,7 @@ REFINED_COMPLEXITY_SYSTEM_PROMPT = """You are a model-routing classifier. The te
 Assign complexity based on the reasoning and capability the refined prompt requires, not merely its length. Low: simple extraction, rewrite, or factual response. Medium: several constraints, explanation, or moderate synthesis. High: substantial multi-step reasoning, complex code, or difficult analysis."""
 
 ANALYSIS_MAX_COMPLETION_TOKENS = 2048
-CLASSIFICATION_MAX_COMPLETION_TOKENS = 64
+CLASSIFICATION_MAX_COMPLETION_TOKENS = 256
 JSON_OBJECT_RESPONSE_FORMAT = {"type": "json_object"}
 
 
