@@ -122,6 +122,14 @@ class PromptRefinementTests(unittest.TestCase):
             "Debug the error.",
         )
         self.assertEqual(
+            post.call_args_list[0].kwargs["json"]["response_format"],
+            pipeline.ANALYSIS_RESPONSE_FORMAT,
+        )
+        self.assertEqual(
+            post.call_args_list[1].kwargs["json"]["response_format"],
+            pipeline.CLASSIFICATION_RESPONSE_FORMAT,
+        )
+        self.assertEqual(
             post.call_args_list[0].kwargs["json"]["max_tokens"],
             pipeline.ANALYSIS_MAX_COMPLETION_TOKENS,
         )
