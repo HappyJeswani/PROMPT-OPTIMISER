@@ -3616,8 +3616,18 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                     data = pending.strip()[5:].strip()
                     if data and data != b"[DONE]":
                         process_stream_event_data(data)
-            except httpx.HTTPError:
-                yield b"Streaming Error: upstream request failed"
+            except httpx.HTTPError as exc:
+                status_code = 502
+                logger.warning(
+                    "Upstream %s streaming transport failed (%s)",
+                    provider,
+                    type(exc).__name__,
+                )
+                yield (
+                    b'event: error\n'
+                    b'data: {"type":"error","error":{"type":"api_error",'
+                    b'"message":"Upstream streaming request failed"}}\n\n'
+                )
             finally:
                 provider_input = (
                     safe_token_count(
