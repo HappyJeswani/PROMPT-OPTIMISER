@@ -385,6 +385,10 @@ class AnthropicModelRoutingTests(unittest.TestCase):
         self.assertEqual(first_cached, first)
         self.assertEqual(second, {"claude-b"})
         self.assertEqual(get.call_count, 2)
+        self.assertEqual(
+            get.call_args_list[0].args[0],
+            "https://api.anthropic.com/v1/models?limit=1000&lifecycle%5B%5D=active",
+        )
         request_headers = get.call_args_list[1].kwargs["headers"]
         self.assertEqual(request_headers["x-api-key"], "anthropic-key-b")
 

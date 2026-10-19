@@ -591,7 +591,7 @@ _provider_models_lock = Lock()
 
 
 PROVIDER_MODEL_ENDPOINTS = {
-    "anthropic": "https://api.anthropic.com/v1/models?limit=1000&lifecycle=active",
+    "anthropic": "https://api.anthropic.com/v1/models?limit=1000&lifecycle%5B%5D=active",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
     "openai": "https://api.openai.com/v1/models",
     "deepseek": "https://api.deepseek.com/models",
