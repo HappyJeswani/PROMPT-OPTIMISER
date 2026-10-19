@@ -219,44 +219,7 @@ Assign complexity based on the reasoning and capability the refined prompt requi
 
 ANALYSIS_MAX_COMPLETION_TOKENS = 2048
 CLASSIFICATION_MAX_COMPLETION_TOKENS = 64
-ANALYSIS_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {
-        "name": "prompt_analysis",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "intent": {
-                    "type": "string",
-                    "enum": ["answer", "clarify", "social"],
-                },
-                "question": {"type": "string"},
-                "refined_prompt": {"type": "string"},
-            },
-            "required": ["intent", "question", "refined_prompt"],
-            "additionalProperties": False,
-        },
-    },
-}
-CLASSIFICATION_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {
-        "name": "prompt_complexity",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "complexity": {
-                    "type": "string",
-                    "enum": ["low", "medium", "high"],
-                },
-            },
-            "required": ["complexity"],
-            "additionalProperties": False,
-        },
-    },
-}
+JSON_OBJECT_RESPONSE_FORMAT = {"type": "json_object"}
 
 
 def optimizer_token_ceiling(text: str) -> tuple[int, int]:
@@ -304,7 +267,7 @@ def _classify_refined_prompt(text: str) -> tuple[str, int | None, int | None]:
                 {"role": "system", "content": REFINED_COMPLEXITY_SYSTEM_PROMPT},
                 {"role": "user", "content": text},
             ],
-            "response_format": CLASSIFICATION_RESPONSE_FORMAT,
+            "response_format": JSON_OBJECT_RESPONSE_FORMAT,
             "temperature": 0,
             "max_tokens": CLASSIFICATION_MAX_COMPLETION_TOKENS,
         },
@@ -347,7 +310,7 @@ def analyze_prompt(text: str) -> dict:
             {"role": "system", "content": ANALYSIS_SYSTEM_PROMPT},
             {"role": "user", "content": text},
         ],
-        "response_format": ANALYSIS_RESPONSE_FORMAT,
+        "response_format": JSON_OBJECT_RESPONSE_FORMAT,
         "temperature": 0,
         "max_tokens": ANALYSIS_MAX_COMPLETION_TOKENS,
     }
