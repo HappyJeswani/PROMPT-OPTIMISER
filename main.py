@@ -3554,6 +3554,11 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                 status_code = response.status_code
                 if response.status_code != 200:
                     await response.aread()
+                    logger.warning(
+                        "Upstream %s streaming request failed (HTTP %s)",
+                        provider,
+                        response.status_code,
+                    )
                     yield f"Upstream Error {response.status_code}: {response.text}".encode("utf-8")
                     return
 
