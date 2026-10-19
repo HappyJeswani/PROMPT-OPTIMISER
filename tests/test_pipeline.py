@@ -121,13 +121,20 @@ class PromptRefinementTests(unittest.TestCase):
             post.call_args_list[1].kwargs["json"]["messages"][-1]["content"],
             "Debug the error.",
         )
+        analysis_format = post.call_args_list[0].kwargs["json"]["response_format"]
+        complexity_format = post.call_args_list[1].kwargs["json"]["response_format"]
+        self.assertEqual(analysis_format["type"], "json_schema")
+        self.assertEqual(complexity_format["type"], "json_schema")
+        self.assertEqual(analysis_format["json_schema"]["name"], "prompt_analysis")
+        self.assertEqual(complexity_format["json_schema"]["name"], "prompt_complexity")
+        self.assertTrue(analysis_format["json_schema"]["strict"])
+        self.assertTrue(complexity_format["json_schema"]["strict"])
         self.assertEqual(
-            post.call_args_list[0].kwargs["json"]["response_format"],
-            pipeline.JSON_OBJECT_RESPONSE_FORMAT,
+            analysis_format["json_schema"]["schema"], pipeline.ANALYSIS_RESPONSE_SCHEMA
         )
         self.assertEqual(
-            post.call_args_list[1].kwargs["json"]["response_format"],
-            pipeline.JSON_OBJECT_RESPONSE_FORMAT,
+            complexity_format["json_schema"]["schema"],
+            pipeline.COMPLEXITY_RESPONSE_SCHEMA,
         )
         self.assertEqual(
             post.call_args_list[0].kwargs["json"]["max_tokens"],
@@ -138,6 +145,15 @@ class PromptRefinementTests(unittest.TestCase):
             pipeline.CLASSIFICATION_MAX_COMPLETION_TOKENS,
         )
         self.assertEqual((result["input_tokens"], result["output_tokens"]), (14, 7))
+
+    def test_non_gpt_oss_optimizer_uses_json_object_mode(self):
+        response_format = pipeline._optimizer_response_format(
+            "llama-3.3-70b-versatile",
+            "prompt_analysis",
+            pipeline.ANALYSIS_RESPONSE_SCHEMA,
+        )
+
+        self.assertEqual(response_format, pipeline.JSON_OBJECT_RESPONSE_FORMAT)
 
     def test_optimizer_token_ceiling_accounts_for_utf8_and_max_outputs(self):
         input_ceiling, output_ceiling = pipeline.optimizer_token_ceiling("é")

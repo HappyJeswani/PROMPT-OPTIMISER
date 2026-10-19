@@ -220,11 +220,16 @@ rejected with HTTP 429 and is not forwarded to the customer-selected provider.
 
 Set all three optimizer budget variables for `GROQ_OPTIMIZER_MODEL`; the
 budget value is in USD and prices are USD per million input/output tokens.
+The `openai/gpt-oss-20b` and `openai/gpt-oss-120b` models use Groq strict
+JSON-schema output for optimizer responses. Other configured models use JSON
+object mode and are validated by the gateway; if analysis cannot be validated,
+the gateway rejects the request with HTTP 503 rather than forwarding it.
 The `.env.example` price values (`$0.075` input and `$0.30` output per million
 tokens) were transcribed from the Groq console screenshot shared on
 2026-10-09 for `openai/gpt-oss-20b`. Confirm those rates in the account before
-using them; they are not fetched or verified dynamically. The optimizer caps its generated output at 2,048
-tokens for refinement and 64 tokens for classification. This is an application
+using them; they are not fetched or verified dynamically. The optimizer caps
+its generated output at 2,048 tokens for refinement and 256 tokens for
+classification. This is an application
 side estimate, not a provider-enforced billing limit: incorrect/stale prices,
 provider-side accounting differences, or taxes can make the Groq invoice
 differ. Re-check the configured prices when changing the optimizer model or

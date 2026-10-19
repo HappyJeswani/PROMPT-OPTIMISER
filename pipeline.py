@@ -220,6 +220,39 @@ Assign complexity based on the reasoning and capability the refined prompt requi
 ANALYSIS_MAX_COMPLETION_TOKENS = 2048
 CLASSIFICATION_MAX_COMPLETION_TOKENS = 256
 JSON_OBJECT_RESPONSE_FORMAT = {"type": "json_object"}
+GROQ_OPTIMIZER_DEFAULT_MODEL = "openai/gpt-oss-20b"
+GROQ_STRICT_JSON_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+ANALYSIS_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": ["answer", "clarify", "social"]},
+        "question": {"type": "string"},
+        "refined_prompt": {"type": "string"},
+    },
+    "required": ["intent", "question", "refined_prompt"],
+    "additionalProperties": False,
+}
+COMPLEXITY_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "complexity": {"type": "string", "enum": ["low", "medium", "high"]},
+    },
+    "required": ["complexity"],
+    "additionalProperties": False,
+}
+
+
+def _optimizer_response_format(model: str, schema_name: str, schema: dict) -> dict:
+    if model not in GROQ_STRICT_JSON_MODELS:
+        return JSON_OBJECT_RESPONSE_FORMAT
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_name,
+            "strict": True,
+            "schema": schema,
+        },
+    }
 
 
 def optimizer_token_ceiling(text: str) -> tuple[int, int]:
@@ -255,6 +288,7 @@ def _classify_refined_prompt(text: str) -> tuple[str, int | None, int | None]:
     groq_key = get_groq_api_key()
     if groq_key is None:
         raise ValueError("No Groq API key is configured")
+    model = os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL)
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={
@@ -262,12 +296,14 @@ def _classify_refined_prompt(text: str) -> tuple[str, int | None, int | None]:
             "Content-Type": "application/json",
         },
         json={
-            "model": os.getenv("GROQ_OPTIMIZER_MODEL", "openai/gpt-oss-20b"),
+            "model": model,
             "messages": [
                 {"role": "system", "content": REFINED_COMPLEXITY_SYSTEM_PROMPT},
                 {"role": "user", "content": text},
             ],
-            "response_format": JSON_OBJECT_RESPONSE_FORMAT,
+            "response_format": _optimizer_response_format(
+                model, "prompt_complexity", COMPLEXITY_RESPONSE_SCHEMA
+            ),
             "temperature": 0,
             "max_tokens": CLASSIFICATION_MAX_COMPLETION_TOKENS,
         },
@@ -304,13 +340,16 @@ def analyze_prompt(text: str) -> dict:
     if not groq_key or "YourReal" in groq_key:
         return fallback
 
+    model = os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL)
     payload = {
-        "model": os.getenv("GROQ_OPTIMIZER_MODEL", "openai/gpt-oss-20b"),
+        "model": model,
         "messages": [
             {"role": "system", "content": ANALYSIS_SYSTEM_PROMPT},
             {"role": "user", "content": text},
         ],
-        "response_format": JSON_OBJECT_RESPONSE_FORMAT,
+        "response_format": _optimizer_response_format(
+            model, "prompt_analysis", ANALYSIS_RESPONSE_SCHEMA
+        ),
         "temperature": 0,
         "max_tokens": ANALYSIS_MAX_COMPLETION_TOKENS,
     }
@@ -387,7 +426,7 @@ def analyze_prompt(text: str) -> dict:
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     upstream_message = error["message"][:300]
         logger.warning(
-            "Prompt analysis unavailable; using pass-through "
+            "Prompt analysis unavailable; returning fallback result "
             "(%s, upstream HTTP %s, %s)",
             type(exc).__name__,
             upstream_status,
