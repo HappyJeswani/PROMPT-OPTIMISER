@@ -3562,6 +3562,45 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                     yield f"Upstream Error {response.status_code}: {response.text}".encode("utf-8")
                     return
 
+                def process_stream_event_data(data):
+                    nonlocal usage, status_code
+                    try:
+                        event_data = json.loads(data)
+                    except json.JSONDecodeError:
+                        return
+                    if not isinstance(event_data, dict):
+                        return
+
+                    error_data = event_data.get("error")
+                    if event_data.get("type") == "error" or isinstance(error_data, dict):
+                        error_type = (
+                            error_data.get("type")
+                            if isinstance(error_data, dict)
+                            else event_data.get("type")
+                        )
+                        error_message = (
+                            error_data.get("message")
+                            if isinstance(error_data, dict)
+                            else event_data.get("message")
+                        )
+                        logger.warning(
+                            "Upstream %s streaming error event (type=%s, message=%s)",
+                            provider,
+                            error_type if isinstance(error_type, str) else "unknown",
+                            error_message[:160]
+                            if isinstance(error_message, str)
+                            else "",
+                        )
+                        status_code = 502
+
+                    usage_data = event_data.get("usage")
+                    if not isinstance(usage_data, dict):
+                        message_data = event_data.get("message")
+                        if isinstance(message_data, dict):
+                            usage_data = message_data.get("usage")
+                    if isinstance(usage_data, dict):
+                        usage = {**(usage or {}), **usage_data}
+
                 pending = b""
                 async for chunk in response.aiter_bytes():
                     pending += chunk
@@ -3571,33 +3610,12 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                         if line.startswith(b"data:"):
                             data = line[5:].strip()
                             if data and data != b"[DONE]":
-                                try:
-                                    event_data = json.loads(data)
-                                    usage_data = event_data.get("usage")
-                                    if not isinstance(usage_data, dict):
-                                        message_data = event_data.get("message")
-                                        if isinstance(message_data, dict):
-                                            usage_data = message_data.get("usage")
-                                    if isinstance(usage_data, dict):
-                                        usage = {
-                                            **(usage or {}),
-                                            **usage_data,
-                                        }
-                                except (json.JSONDecodeError, AttributeError):
-                                    pass
+                                process_stream_event_data(data)
                     yield chunk
                 if pending.strip().startswith(b"data:"):
-                    try:
-                        event_data = json.loads(pending.strip()[5:].strip())
-                        usage_data = event_data.get("usage")
-                        if not isinstance(usage_data, dict):
-                            message_data = event_data.get("message")
-                            if isinstance(message_data, dict):
-                                usage_data = message_data.get("usage")
-                        if isinstance(usage_data, dict):
-                            usage = {**(usage or {}), **usage_data}
-                    except (json.JSONDecodeError, AttributeError):
-                        pass
+                    data = pending.strip()[5:].strip()
+                    if data and data != b"[DONE]":
+                        process_stream_event_data(data)
             except httpx.HTTPError:
                 yield b"Streaming Error: upstream request failed"
             finally:

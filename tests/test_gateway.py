@@ -116,6 +116,16 @@ class FakeAnthropicStreamingResponse:
         )
 
 
+class FakeAnthropicStreamingErrorResponse:
+    status_code = 200
+
+    async def aiter_bytes(self):
+        yield (
+            b'event: error\n'
+            b'data: {"type":"error","error":{"type":"permission_error","message":"403 Blocked"}}\n\n'
+        )
+
+
 class FakeAnthropicStreamingClient:
     def __init__(self, *args, **kwargs):
         pass
@@ -131,6 +141,11 @@ class FakeAnthropicStreamingClient:
 
     async def send(self, _request, stream=False):
         return FakeAnthropicStreamingResponse()
+
+
+class FakeAnthropicStreamingErrorClient(FakeAnthropicStreamingClient):
+    async def send(self, _request, stream=False):
+        return FakeAnthropicStreamingErrorResponse()
 
 
 class GatewayIntegrationTests(unittest.TestCase):
@@ -682,6 +697,67 @@ class GatewayIntegrationTests(unittest.TestCase):
             provider_output_tokens=9,
             wallet_reservation_id="test-reservation",
         )
+
+    @patch.dict(
+        "os.environ",
+        {
+            "ANTHROPIC_MODEL_LOW": "claude-haiku",
+            "ANTHROPIC_MODEL_MEDIUM": "claude-sonnet",
+            "ANTHROPIC_MODEL_HIGH": "claude-opus",
+        },
+        clear=True,
+    )
+    @patch.object(
+        main,
+        "analyze_prompt",
+        return_value={
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Explain why tests are useful.",
+            "analyzed": True,
+            "input_tokens": 4,
+            "output_tokens": 2,
+        },
+    )
+    @patch.object(
+        main,
+        "discover_provider_models",
+        return_value=[
+            {"id": "claude-haiku", "name": "Claude Haiku"},
+            {"id": "claude-sonnet", "name": "Claude Sonnet"},
+            {"id": "claude-opus", "name": "Claude Opus"},
+        ],
+    )
+    @patch.object(main.httpx, "AsyncClient", FakeAnthropicStreamingErrorClient)
+    def test_anthropic_stream_logs_error_event_and_marks_request_failed(
+        self, _available_models, _analysis
+    ):
+        with self.assertLogs(main.logger, level="WARNING") as captured_logs:
+            response = self.client.post(
+                "/v1/messages",
+                headers={
+                    "x-provider": "anthropic",
+                    "x-provider-api-key": "customer-anthropic-key",
+                },
+                json={
+                    "stream": True,
+                    "model": "claude-user-requested-model",
+                    "max_tokens": 333,
+                    "messages": [
+                        {"role": "user", "content": "Explain why tests are useful."}
+                    ],
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("403 Blocked", response.text)
+        self.assertIn(
+            "Upstream anthropic streaming error event "
+            "(type=permission_error, message=403 Blocked)",
+            "\n".join(captured_logs.output),
+        )
+        self.assertEqual(self.record_usage_mock.call_args.args[1:3], ("failed", 502))
 
 
 class AnalyticsEndpointTests(unittest.TestCase):
