@@ -39,6 +39,16 @@ class SecretMaskingTests(unittest.TestCase):
         self.assertIn("[REDACTED]", sanitized[0]["text"])
         self.assertEqual(sanitized[1], {"type": "image"})
 
+    def test_sanitizes_secrets_inside_tool_result_content(self):
+        token = "sk-ant-" + "C" * 24
+
+        sanitized = pipeline.sanitize_message_content(
+            [{"type": "tool_result", "content": f"Read value: {token}"}]
+        )
+
+        self.assertNotIn(token, sanitized[0]["content"])
+        self.assertIn("[REDACTED]", sanitized[0]["content"])
+
 
 class FluffRemovalTests(unittest.TestCase):
     def test_removes_filler_and_reports_removal_count(self):

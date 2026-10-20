@@ -3213,10 +3213,34 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
         for message in messages
     ]
     want_stream = body.get("stream", False)
-    last_msg = message_text(messages[last_user_index].get("content"))
+    prompt_user_index = last_user_index
+    last_user_content = messages[last_user_index].get("content")
+    last_msg = message_text(last_user_content)
     if not last_msg.strip():
-        record_usage(auth["client_id"], "failed", 400)
-        raise HTTPException(status_code=400, detail="The latest user message must contain text")
+        has_tool_result = isinstance(last_user_content, list) and any(
+            isinstance(block, dict) and block.get("type") == "tool_result"
+            for block in last_user_content
+        )
+        if has_tool_result:
+            prompt_user_index = next(
+                (
+                    index
+                    for index in range(last_user_index - 1, -1, -1)
+                    if messages[index].get("role") == "user"
+                    and message_text(messages[index].get("content")).strip()
+                ),
+                last_user_index,
+            )
+            if prompt_user_index != last_user_index:
+                last_msg = message_text(
+                    messages[prompt_user_index].get("content")
+                )
+        if not last_msg.strip():
+            record_usage(auth["client_id"], "failed", 400)
+            raise HTTPException(
+                status_code=400,
+                detail="The latest user message must contain text",
+            )
     
     # ---------------------------------------------------------
     # PIPELINE EXECUTION
@@ -3288,8 +3312,8 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
         }
 
     refined_text = analysis["refined_prompt"]
-    messages[last_user_index]["content"] = replace_message_text(
-        messages[last_user_index].get("content"), refined_text
+    messages[prompt_user_index]["content"] = replace_message_text(
+        messages[prompt_user_index].get("content"), refined_text
     )
     # Layer 4 routes the request using the analyzer's complexity and current account access.
     if not provider_api_key:

@@ -108,6 +108,13 @@ def sanitize_message_content(content):
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
                 item = {**item, "text": mask_secrets(item["text"])[0]}
+            elif isinstance(item, dict) and item.get("type") == "tool_result":
+                tool_content = item.get("content")
+                if isinstance(tool_content, (str, list)):
+                    item = {
+                        **item,
+                        "content": sanitize_message_content(tool_content),
+                    }
             sanitized.append(item)
         return sanitized
     return content

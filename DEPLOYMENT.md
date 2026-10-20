@@ -330,6 +330,10 @@ later. Configure the gateway key as `ANTHROPIC_AUTH_TOKEN`, leave
 `ANTHROPIC_API_KEY` unset, and set the two custom headers above. This routes
 Claude Code through the gateway while keeping its gateway authentication
 separate from the customer's Anthropic key.
+Anthropic tool-use continuations are forwarded with their `tool_result` blocks
+intact; when a continuation has no ordinary user text, the gateway analyzes the
+most recent preceding text from the conversation. Text inside tool results is
+also checked by the secret masker.
 
 Gemini, OpenAI, DeepSeek, and Groq customer-key generation routing are not
 available on `POST /v1/chat/completions`, which accepts the OpenAI Chat

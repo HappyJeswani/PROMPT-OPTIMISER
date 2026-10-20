@@ -613,6 +613,107 @@ class GatewayIntegrationTests(unittest.TestCase):
             wallet_reservation_id="test-reservation",
         )
 
+    @patch.dict(
+        "os.environ",
+        {
+            "ANTHROPIC_MODEL_LOW": "claude-haiku",
+            "ANTHROPIC_MODEL_MEDIUM": "claude-sonnet",
+            "ANTHROPIC_MODEL_HIGH": "claude-opus",
+        },
+        clear=True,
+    )
+    @patch.object(
+        main,
+        "analyze_prompt",
+        return_value={
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Read the file and report its first package.",
+            "analyzed": True,
+            "input_tokens": 4,
+            "output_tokens": 2,
+        },
+    )
+    @patch.object(
+        main,
+        "discover_provider_models",
+        return_value=[
+            {"id": "claude-haiku", "name": "Claude Haiku"},
+            {"id": "claude-sonnet", "name": "Claude Sonnet"},
+            {"id": "claude-opus", "name": "Claude Opus"},
+        ],
+    )
+    @patch.object(main.httpx, "AsyncClient", FakeAnthropicAsyncClient)
+    def test_anthropic_tool_result_continuation_reaches_upstream(
+        self, _available_models, analyze
+    ):
+        tool_result_secret = "sk-ant-" + "C" * 24
+        response = self.client.post(
+            "/v1/messages",
+            headers={
+                "x-provider": "anthropic",
+                "x-provider-api-key": "customer-anthropic-key",
+            },
+            json={
+                "model": "claude-user-requested-model",
+                "max_tokens": 333,
+                "tools": [
+                    {
+                        "name": "Read",
+                        "description": "Read a file.",
+                        "input_schema": {"type": "object"},
+                    }
+                ],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Read lines 1-3 of requirements.txt and identify the first package.",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_read_1",
+                                "name": "Read",
+                                "input": {"file_path": "requirements.txt"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_read_1",
+                                "content": f"1: package {tool_result_secret}",
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        analyze.assert_called_once_with(
+            "Read lines 1-3 of requirements.txt and identify the first package."
+        )
+        sent = FakeAnthropicAsyncClient.captured_request["payload"]
+        self.assertEqual(
+            sent["messages"][0]["content"],
+            "Read the file and report its first package.",
+        )
+        self.assertEqual(
+            sent["messages"][1]["content"][0]["type"],
+            "tool_use",
+        )
+        tool_result = sent["messages"][2]["content"][0]
+        self.assertEqual(tool_result["type"], "tool_result")
+        self.assertIn("[REDACTED]", tool_result["content"])
+        self.assertNotIn(tool_result_secret, tool_result["content"])
+        self.assertEqual(sent["tools"][0]["name"], "Read")
+
     def test_rejects_unimplemented_byok_provider_explicitly(self):
         response = self.client.post(
             "/v1/messages",
