@@ -3547,6 +3547,7 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
     async def stream_response():
         usage = None
         status_code = 502
+        message_stop_received = False
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
                 req = client.build_request("POST", url, headers=headers, json=payload)
@@ -3563,13 +3564,16 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                     return
 
                 def process_stream_event_data(data):
-                    nonlocal usage, status_code
+                    nonlocal usage, status_code, message_stop_received
                     try:
                         event_data = json.loads(data)
                     except json.JSONDecodeError:
                         return
                     if not isinstance(event_data, dict):
                         return
+
+                    if event_data.get("type") == "message_stop":
+                        message_stop_received = True
 
                     error_data = event_data.get("error")
                     if event_data.get("type") == "error" or isinstance(error_data, dict):
@@ -3616,6 +3620,15 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                     data = pending.strip()[5:].strip()
                     if data and data != b"[DONE]":
                         process_stream_event_data(data)
+                if (
+                    provider == "anthropic"
+                    and status_code == 200
+                    and not message_stop_received
+                ):
+                    status_code = 502
+                    logger.warning(
+                        "Upstream anthropic streaming ended before message_stop"
+                    )
             except httpx.HTTPError as exc:
                 status_code = 502
                 logger.warning(
