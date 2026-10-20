@@ -192,6 +192,46 @@ class PromptRefinementTests(unittest.TestCase):
 
     @patch("pipeline.requests.post")
     @patch("pipeline.os.getenv", side_effect=test_getenv)
+    def test_provider_error_log_identifies_optimizer_stage_safely(self, _getenv, post):
+        analysis_response = Mock(
+            status_code=200,
+            json=Mock(
+                return_value={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    '{"intent":"answer","question":"",'
+                                    '"refined_prompt":"Refined prompt."}'
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+                }
+            ),
+        )
+        classification_error = Mock(status_code=400)
+        classification_error.json.return_value = {
+            "error": {"message": "Failed to validate JSON."}
+        }
+        classification_error.raise_for_status.side_effect = pipeline.requests.HTTPError(
+            "Bad request", response=classification_error
+        )
+        post.side_effect = [analysis_response, classification_error]
+
+        with self.assertLogs(pipeline.logger, level="WARNING") as captured_logs:
+            result = pipeline.analyze_prompt("A normal prompt.")
+
+        self.assertFalse(result["analyzed"])
+        log_message = "\n".join(captured_logs.output)
+        self.assertIn("stage=complexity classification", log_message)
+        self.assertIn("model=openai/gpt-oss-20b", log_message)
+        self.assertIn("response_format=json_schema", log_message)
+        self.assertNotIn("A normal prompt.", log_message)
+
+    @patch("pipeline.requests.post")
+    @patch("pipeline.os.getenv", side_effect=test_getenv)
     def test_returns_refined_text_on_success(self, _getenv, post):
         analysis_response = Mock(
             status_code=200,

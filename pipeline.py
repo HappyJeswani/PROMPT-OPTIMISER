@@ -295,7 +295,10 @@ def _classify_refined_prompt(text: str) -> tuple[str, int | None, int | None]:
     groq_key = get_groq_api_key()
     if groq_key is None:
         raise ValueError("No Groq API key is configured")
-    model = os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL)
+    model = (
+        os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL).strip()
+        or GROQ_OPTIMIZER_DEFAULT_MODEL
+    )
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={
@@ -347,7 +350,10 @@ def analyze_prompt(text: str) -> dict:
     if not groq_key or "YourReal" in groq_key:
         return fallback
 
-    model = os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL)
+    model = (
+        os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL).strip()
+        or GROQ_OPTIMIZER_DEFAULT_MODEL
+    )
     payload = {
         "model": model,
         "messages": [
@@ -360,6 +366,8 @@ def analyze_prompt(text: str) -> dict:
         "temperature": 0,
         "max_tokens": ANALYSIS_MAX_COMPLETION_TOKENS,
     }
+    optimizer_stage = "prompt analysis"
+    response_format_type = payload["response_format"]["type"]
     try:
         response = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
@@ -389,6 +397,10 @@ def analyze_prompt(text: str) -> dict:
         if len(refined) > max(500, len(text) * 3):
             raise ValueError("Analyzer returned an oversized prompt")
         refined = refined.strip()
+        optimizer_stage = "complexity classification"
+        response_format_type = _optimizer_response_format(
+            model, "prompt_complexity", COMPLEXITY_RESPONSE_SCHEMA
+        )["type"]
         complexity, complexity_input_tokens, complexity_output_tokens = (
             _classify_refined_prompt(refined)
         )
@@ -434,7 +446,11 @@ def analyze_prompt(text: str) -> dict:
                     upstream_message = error["message"][:300]
         logger.warning(
             "Prompt analysis unavailable; returning fallback result "
-            "(%s, upstream HTTP %s, %s)",
+            "(stage=%s, model=%s, response_format=%s, %s, "
+            "upstream HTTP %s, %s)",
+            optimizer_stage,
+            model,
+            response_format_type,
             type(exc).__name__,
             upstream_status,
             upstream_message,
