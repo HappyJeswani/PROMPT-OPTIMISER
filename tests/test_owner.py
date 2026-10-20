@@ -16,6 +16,7 @@ from models import (
     GatewayDemoKey,
     GatewayEnterprisePlanPurchase,
     GatewayFeedback,
+    GatewayOptimizerBypassEvent,
     GatewayOwnerAuditLog,
     GatewayUsageEvent,
     GatewayWallet,
@@ -97,12 +98,44 @@ class OwnerDashboardTests(unittest.TestCase):
         self.assertEqual(overview["users"]["total"], 2)
         self.assertEqual(overview["requests"]["last_7d"], 1)
         self.assertEqual(overview["money"]["customer_balances_usd"], "5")
+        self.assertEqual(overview["optimizer_bypasses_24h"]["count"], 0)
         listing = self.client.get("/owner/users", params={"q": "customer"}).json()
         self.assertEqual(listing["total"], 1)
         self.assertEqual(listing["users"][0]["active_keys"], 1)
         self.assertEqual(listing["users"][0]["requests_30d"], 1)
         detail = self.client.get(f"/owner/users/{self.customer_id}").json()
         self.assertEqual(detail["wallet"]["available_usd"], "5")
+
+    def test_overview_reports_recent_optimizer_bypasses_without_prompt_text(self):
+        self.assertNotIn(
+            "prompt",
+            GatewayOptimizerBypassEvent.__table__.columns.keys(),
+        )
+        with self.session_factory() as session:
+            session.add(
+                GatewayOptimizerBypassEvent(
+                    api_key_id=self.key_id,
+                    failure_type="HTTPError",
+                    failure_stage="complexity classification",
+                    status_code=429,
+                )
+            )
+            session.commit()
+
+        bypass = self.client.get("/owner/overview").json()[
+            "optimizer_bypasses_24h"
+        ]
+        self.assertEqual(bypass["count"], 1)
+        self.assertEqual(
+            bypass["latest"]["failure_type"],
+            "HTTPError",
+        )
+        self.assertEqual(
+            bypass["latest"]["failure_stage"],
+            "complexity classification",
+        )
+        self.assertEqual(bypass["latest"]["status_code"], 429)
+        self.assertIsNotNone(bypass["latest"]["at"])
 
     def test_owner_wallet_views_include_unmigrated_legacy_balances(self):
         with self.session_factory() as session:

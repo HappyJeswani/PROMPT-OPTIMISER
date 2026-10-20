@@ -136,6 +136,24 @@ class GatewayUsageEvent(Base):
     status_code = Column(Integer, nullable=False)
 
 
+class GatewayOptimizerBypassEvent(Base):
+    __tablename__ = "gateway_optimizer_bypass_events"
+
+    id = Column(Integer, primary_key=True)
+    api_key_id = Column(
+        Integer, ForeignKey("gateway_api_keys.id"), nullable=False, index=True
+    )
+    created_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        nullable=False,
+        index=True,
+    )
+    failure_type = Column(String(80), nullable=False)
+    failure_stage = Column(String(80), nullable=False)
+    status_code = Column(Integer, nullable=True)
+
+
 class GatewayChargeEstimate(Base):
     __tablename__ = "gateway_charge_estimates"
 

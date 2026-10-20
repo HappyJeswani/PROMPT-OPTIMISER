@@ -337,18 +337,34 @@ def _classify_refined_prompt(text: str) -> tuple[str, int | None, int | None]:
     )
 
 
-def analyze_prompt(text: str) -> dict:
-    """Refine first, then classify the refined prompt using the Groq optimizer."""
-    groq_key = get_groq_api_key()
-    fallback = {
+def fallback_prompt_analysis(
+    text: str,
+    *,
+    failure_type: str,
+    failure_stage: str,
+    status_code: int | None = None,
+) -> dict:
+    return {
         "intent": "answer",
         "question": "",
         "complexity": _fallback_complexity(text),
         "refined_prompt": text,
         "analyzed": False,
+        "optimizer_failure_type": failure_type,
+        "optimizer_failure_stage": failure_stage,
+        "optimizer_failure_status": status_code,
     }
+
+
+def analyze_prompt(text: str) -> dict:
+    """Refine first, then classify the refined prompt using the Groq optimizer."""
+    groq_key = get_groq_api_key()
     if not groq_key or "YourReal" in groq_key:
-        return fallback
+        return fallback_prompt_analysis(
+            text,
+            failure_type="OptimizerNotConfigured",
+            failure_stage="configuration",
+        )
 
     model = (
         os.getenv("GROQ_OPTIMIZER_MODEL", GROQ_OPTIMIZER_DEFAULT_MODEL).strip()
@@ -432,30 +448,23 @@ def analyze_prompt(text: str) -> dict:
         upstream_status = (
             exc.response.status_code
             if isinstance(exc, requests.RequestException) and exc.response is not None
-            else "unavailable"
+            else None
         )
-        upstream_message = ""
-        if isinstance(exc, requests.RequestException) and exc.response is not None:
-            try:
-                error_body = exc.response.json()
-            except ValueError:
-                error_body = {}
-            if isinstance(error_body, dict):
-                error = error_body.get("error")
-                if isinstance(error, dict) and isinstance(error.get("message"), str):
-                    upstream_message = error["message"][:300]
         logger.warning(
             "Prompt analysis unavailable; returning fallback result "
-            "(stage=%s, model=%s, response_format=%s, %s, "
-            "upstream HTTP %s, %s)",
+            "(stage=%s, model=%s, response_format=%s, %s, upstream HTTP %s)",
             optimizer_stage,
             model,
             response_format_type,
             type(exc).__name__,
-            upstream_status,
-            upstream_message,
+            upstream_status if upstream_status is not None else "unavailable",
         )
-        return fallback
+        return fallback_prompt_analysis(
+            text,
+            failure_type=type(exc).__name__,
+            failure_stage=optimizer_stage,
+            status_code=upstream_status,
+        )
 
 
 def refine_prompt(text: str) -> tuple[str, bool]:

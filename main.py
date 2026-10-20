@@ -8,7 +8,7 @@ import requests
 import json
 import secrets
 import time
-from typing import Literal
+from typing import Literal, Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from uuid import uuid4
@@ -19,7 +19,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database import Base, SessionLocal, engine
 from models import (
@@ -31,6 +31,7 @@ from models import (
     GatewayEnterpriseEntitlement,
     GatewayEnterprisePlanPurchase,
     GatewayFeedback,
+    GatewayOptimizerBypassEvent,
     GatewayPaddleTopUp,
     GatewayRateLimitBucket,
     GatewayUsageEvent,
@@ -53,6 +54,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pipeline import (
     analyze_prompt,
     discover_provider_models,
+    fallback_prompt_analysis,
     get_available_groq_models,
     get_groq_api_key,
     is_social_only,
@@ -135,6 +137,47 @@ class BodySizeLimitMiddleware:
 
 class _BodyTooLarge(Exception):
     pass
+
+
+class RequestTelemetryMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = uuid4().hex
+        scope.setdefault("state", {})["request_id"] = request_id
+        started_at = time.perf_counter()
+        status_code = 500
+
+        async def send_with_request_id(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                headers = [
+                    (name, value)
+                    for name, value in message.get("headers", [])
+                    if name.lower() != b"x-request-id"
+                ]
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            duration_ms = (time.perf_counter() - started_at) * 1000
+            logger.info(
+                "http_request_complete request_id=%s method=%s "
+                "status_code=%s duration_ms=%.2f",
+                request_id,
+                scope.get("method", "unknown"),
+                status_code,
+                duration_ms,
+            )
 
 
 
@@ -325,10 +368,16 @@ app.add_middleware(
         "x-provider",
         "x-provider-api-key",
     ],
+    expose_headers=[
+        "X-Gateway-Optimizer-Status",
+        "X-Gateway-Notice",
+        "X-Request-ID",
+    ],
 )
 
 
 app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(RequestTelemetryMiddleware)
 
 
 @app.middleware("http")
@@ -781,6 +830,156 @@ def optimizer_usage_headers(analysis: dict) -> dict[str, str]:
     return headers
 
 
+OPTIMIZER_BYPASS_NOTICE = (
+    "Relay notice: Prompt optimization was unavailable. This request used the "
+    "original prompt and fallback model routing."
+)
+
+
+def optimizer_bypassed(analysis: dict) -> bool:
+    return analysis.get("intent") != "social" and not analysis.get("analyzed")
+
+
+def optimizer_bypass_headers(bypassed: bool) -> dict[str, str]:
+    if not bypassed:
+        return {}
+    return {
+        "X-Gateway-Optimizer-Status": "bypassed",
+        "X-Gateway-Notice": OPTIMIZER_BYPASS_NOTICE,
+    }
+
+
+def record_optimizer_bypass(api_key_id: int, analysis: dict) -> None:
+    failure_type = analysis.get("optimizer_failure_type")
+    failure_stage = analysis.get("optimizer_failure_stage")
+    status_code = analysis.get("optimizer_failure_status")
+    if not isinstance(failure_type, str) or not failure_type:
+        failure_type = "OptimizerUnavailable"
+    if not isinstance(failure_stage, str) or not failure_stage:
+        failure_stage = "prompt analysis"
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        status_code = None
+
+    db = SessionLocal()
+    try:
+        db.add(
+            GatewayOptimizerBypassEvent(
+                api_key_id=api_key_id,
+                failure_type=failure_type[:80],
+                failure_stage=failure_stage[:80],
+                status_code=status_code,
+            )
+        )
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Failed to persist optimizer bypass alert.")
+    finally:
+        db.close()
+
+
+def _notice_is_plain_text(text: str) -> bool:
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return True
+    return False
+
+
+def _openai_notice_allowed(body: dict) -> bool:
+    return not any(
+        body.get(field)
+        for field in (
+            "tools",
+            "tool_choice",
+            "functions",
+            "function_call",
+            "response_format",
+            "modalities",
+            "audio",
+        )
+    )
+
+
+def _anthropic_notice_allowed(body: dict) -> bool:
+    return not any(
+        body.get(field)
+        for field in ("tools", "tool_choice", "output_config", "response_format", "thinking")
+    )
+
+
+def _add_openai_optimizer_notice(response_body: dict) -> None:
+    choices = response_body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return
+    choice = choices[0]
+    if not isinstance(choice, dict) or choice.get("finish_reason") in {
+        "tool_calls",
+        "function_call",
+    }:
+        return
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("tool_calls") or message.get(
+        "function_call"
+    ):
+        return
+    content = message.get("content")
+    if isinstance(content, str) and _notice_is_plain_text(content):
+        message["content"] = f"{OPTIMIZER_BYPASS_NOTICE}\n\n{content}"
+
+
+def _add_anthropic_optimizer_notice(response_body: dict) -> None:
+    if response_body.get("stop_reason") == "tool_use":
+        return
+    content = response_body.get("content")
+    if not isinstance(content, list) or not content:
+        return
+    if any(
+        not isinstance(block, dict) or block.get("type") != "text"
+        for block in content
+    ):
+        return
+    text = content[0].get("text")
+    if isinstance(text, str) and _notice_is_plain_text(text):
+        content[0]["text"] = f"{OPTIMIZER_BYPASS_NOTICE}\n\n{text}"
+
+
+def _sse_frame_data(lines: list[bytes]) -> tuple[int | None, bytes | None]:
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith(b"data:"):
+            return index, stripped[5:].lstrip()
+    return None, None
+
+
+def _encode_sse_frame(lines: list[bytes]) -> bytes:
+    normalized = [line[:-1] if line.endswith(b"\r") else line for line in lines]
+    return b"\n".join(normalized) + b"\n\n"
+
+
+def _replace_sse_frame_data(lines: list[bytes], index: int, data: bytes) -> None:
+    line = lines[index]
+    indentation = line[: len(line) - len(line.lstrip())]
+    lines[index] = indentation + b"data: " + data
+
+
+_SAFE_UPSTREAM_RESPONSE_HEADERS = frozenset(
+    {"retry-after", "request-id", "x-request-id", "anthropic-request-id"}
+)
+_SAFE_UPSTREAM_RESPONSE_HEADER_PREFIXES = ("x-ratelimit-", "anthropic-ratelimit-")
+
+
+def _safe_upstream_response_headers(
+    headers: Mapping[str, str],
+) -> dict[str, str]:
+    return {
+        name: value
+        for name, value in headers.items()
+        if name.lower() in _SAFE_UPSTREAM_RESPONSE_HEADERS
+        or name.lower().startswith(_SAFE_UPSTREAM_RESPONSE_HEADER_PREFIXES)
+    }
+
+
 def _optimizer_budget_settings() -> tuple[Decimal, Decimal, Decimal]:
     setting_names = (
         "GROQ_OPTIMIZER_MONTHLY_BUDGET_USD",
@@ -967,16 +1166,19 @@ def _run_budgeted_prompt_analysis(prompt: str) -> dict:
             output_price,
         )
         raise
-    input_tokens = (
-        safe_token_count(analysis.get("input_tokens"))
-        if analysis.get("analyzed")
-        else None
-    )
-    output_tokens = (
-        safe_token_count(analysis.get("output_tokens"))
-        if analysis.get("analyzed")
-        else None
-    )
+    if analysis.get("optimizer_failure_type") == "OptimizerNotConfigured":
+        input_tokens = output_tokens = 0
+    else:
+        input_tokens = (
+            safe_token_count(analysis.get("input_tokens"))
+            if analysis.get("analyzed")
+            else None
+        )
+        output_tokens = (
+            safe_token_count(analysis.get("output_tokens"))
+            if analysis.get("analyzed")
+            else None
+        )
     settle_optimizer_budget(
         reservation_nanos,
         input_tokens,
@@ -991,24 +1193,22 @@ def _run_budgeted_prompt_analysis(prompt: str) -> dict:
 async def analyze_prompt_with_budget(prompt: str) -> dict:
     try:
         return await run_in_threadpool(_run_budgeted_prompt_analysis, prompt)
-    except OptimizerBudgetConfigurationError as exc:
+    except OptimizerBudgetConfigurationError:
         logger.error("Groq optimizer budget configuration is incomplete or invalid.")
-        raise HTTPException(
+        return fallback_prompt_analysis(
+            prompt,
+            failure_type="OptimizerBudgetConfigurationError",
+            failure_stage="budget reservation",
             status_code=503,
-            detail="Prompt optimization is disabled until its monthly budget and Groq prices are configured.",
-        ) from exc
-    except OptimizerMonthlyBudgetExceeded as exc:
-        logger.warning("Groq optimizer monthly budget exhausted.")
-        now = datetime.now(timezone.utc)
-        next_month = (now.replace(day=28) + timedelta(days=4)).replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
         )
-        retry_after = max(1, math.ceil((next_month - now).total_seconds()))
-        raise HTTPException(
+    except OptimizerMonthlyBudgetExceeded:
+        logger.warning("Groq optimizer monthly budget exhausted.")
+        return fallback_prompt_analysis(
+            prompt,
+            failure_type="OptimizerMonthlyBudgetExceeded",
+            failure_stage="budget reservation",
             status_code=429,
-            detail="The gateway's monthly Groq optimizer budget has been reached.",
-            headers={"Retry-After": str(retry_after)},
-        ) from exc
+        )
 
 
 def consume_rate_limit(
@@ -1364,44 +1564,33 @@ def _create_paddle_transaction(
     return {"id": transaction_id, "checkout_url": checkout_url}
 
 
-def _paddle_error_summary(response: requests.Response | None) -> str:
+def _paddle_error_code(response: requests.Response | None) -> str | None:
     if response is None:
-        return "no response body"
+        return None
     try:
         payload = response.json()
     except ValueError:
-        return "non-JSON response"
+        return None
     if not isinstance(payload, dict):
-        return "unrecognized error response"
+        return None
     error = payload.get("error")
     if not isinstance(error, dict):
-        return "unrecognized error response"
-
-    parts = []
-    for name in ("code", "type", "detail"):
-        value = error.get(name)
-        if isinstance(value, str) and value.strip():
-            parts.append(f"{name}={value.strip()[:240]}")
-    details = error.get("errors")
-    if isinstance(details, list):
-        for item in details[:3]:
-            if not isinstance(item, dict):
-                continue
-            field = item.get("field")
-            code = item.get("code")
-            message = item.get("message")
-            parts.append(
-                " ".join(
-                    f"{name}={value.strip()[:160]}"
-                    for name, value in (
-                        ("field", field),
-                        ("code", code),
-                        ("message", message),
-                    )
-                    if isinstance(value, str) and value.strip()
-                )
-            )
-    return "; ".join(parts) or "Paddle returned an unspecified API error"
+        return None
+    code = error.get("code")
+    if not isinstance(code, str):
+        return None
+    safe_code = code.strip()
+    if (
+        not safe_code
+        or len(safe_code) > 64
+        or not all(
+            character.isascii()
+            and (character.isalnum() or character in "._-")
+            for character in safe_code
+        )
+    ):
+        return None
+    return safe_code
 
 
 @app.get("/me")
@@ -1661,6 +1850,7 @@ async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
 
 @app.post("/account/billing/checkout", status_code=201)
 async def create_account_billing_checkout(
+    request: Request,
     payload: CreatePaddleCheckoutRequest,
     identity: dict = Depends(verify_firebase_user),
 ):
@@ -1714,9 +1904,11 @@ async def create_account_billing_checkout(
     except requests.RequestException as exc:
         status = exc.response.status_code if exc.response is not None else None
         logger.warning(
-            "Paddle checkout creation failed (HTTP %s): %s",
+            "Paddle checkout creation failed request_id=%s status_code=%s "
+            "provider_error_code=%s",
+            getattr(request.state, "request_id", "unavailable"),
             status or "unavailable",
-            _paddle_error_summary(exc.response),
+            _paddle_error_code(exc.response) or "unavailable",
         )
         raise HTTPException(
             status_code=502,
@@ -2767,6 +2959,17 @@ async def openai_compatible_chat_endpoint(
     request: Request,
     auth: dict = Depends(verify_api_key),
 ):
+    if auth.get("is_demo"):
+        record_usage(auth["client_id"], "failed", 403)
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Demo keys are limited to Anthropic Messages requests. Use "
+                "/v1/messages with x-provider: anthropic and "
+                "x-provider-api-key."
+            ),
+        )
+
     provider = request.headers.get("x-provider", "").strip().lower()
     provider_api_key = request.headers.get("x-provider-api-key", "").strip()
     endpoint = OPENAI_COMPATIBLE_CHAT_ENDPOINTS.get(provider)
@@ -2860,12 +3063,12 @@ async def openai_compatible_chat_endpoint(
     except HTTPException as exc:
         record_usage(auth["client_id"], "failed", exc.status_code)
         raise
-    if not analysis["analyzed"] and analysis["intent"] != "social":
-        record_usage(auth["client_id"], "failed", 503)
-        raise HTTPException(
-            status_code=503,
-            detail="Prompt refinement/classification is unavailable; request not forwarded.",
-        )
+    optimizer_was_bypassed = optimizer_bypassed(analysis)
+    if optimizer_was_bypassed:
+        record_optimizer_bypass(auth["client_id"], analysis)
+    optimizer_notice_allowed = (
+        optimizer_was_bypassed and _openai_notice_allowed(body)
+    )
     if analysis["intent"] == "clarify":
         input_tokens = safe_token_count(analysis.get("input_tokens"))
         output_tokens = safe_token_count(analysis.get("output_tokens"))
@@ -2916,7 +3119,11 @@ async def openai_compatible_chat_endpoint(
             input_tokens=safe_token_count(analysis.get("input_tokens")),
             output_tokens=safe_token_count(analysis.get("output_tokens")),
         )
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        ) from exc
     except requests.RequestException as exc:
         status_code = exc.response.status_code if exc.response is not None else None
         logger.warning(
@@ -2935,6 +3142,7 @@ async def openai_compatible_chat_endpoint(
         raise HTTPException(
             status_code=502,
             detail=f"Could not fetch the current {provider} model catalog.",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
         ) from exc
     try:
         routing = route_provider_model(provider, analysis["complexity"], catalog)
@@ -2947,7 +3155,11 @@ async def openai_compatible_chat_endpoint(
             input_tokens=safe_token_count(analysis.get("input_tokens")),
             output_tokens=safe_token_count(analysis.get("output_tokens")),
         )
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        ) from exc
     target_model = routing["model"]
 
     policy = {
@@ -2976,6 +3188,7 @@ async def openai_compatible_chat_endpoint(
         raise HTTPException(
             status_code=400,
             detail="Specify only one of max_tokens or max_completion_tokens.",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
         )
     max_output_tokens = _bounded_output_tokens(body)
     output_limit_field = (
@@ -2985,7 +3198,11 @@ async def openai_compatible_chat_endpoint(
     want_stream = payload.get("stream", False)
     if not isinstance(want_stream, bool):
         record_usage(auth["client_id"], "failed", 400, target_model, routing["tier"])
-        raise HTTPException(status_code=400, detail="stream must be a boolean")
+        raise HTTPException(
+            status_code=400,
+            detail="stream must be a boolean",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        )
     if want_stream:
         payload.setdefault("stream_options", {"include_usage": True})
     headers = {
@@ -3007,10 +3224,12 @@ async def openai_compatible_chat_endpoint(
             raise HTTPException(
                 status_code=429,
                 detail="Demo usage allowance is exhausted or too small for this request.",
+                headers=optimizer_bypass_headers(optimizer_was_bypassed),
             )
         raise HTTPException(
             status_code=402,
             detail="Insufficient prepaid USD wallet balance for this request.",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
         )
 
     if not want_stream:
@@ -3028,12 +3247,22 @@ async def openai_compatible_chat_endpoint(
                 safe_token_count(analysis.get("output_tokens")),
                 wallet_reservation_id=wallet_reservation_id,
             )
-            raise HTTPException(status_code=502, detail="Upstream request failed") from exc
+            raise HTTPException(
+                status_code=502,
+                detail="Upstream request failed",
+                headers=optimizer_bypass_headers(optimizer_was_bypassed),
+            ) from exc
 
         try:
             response_body = response.json()
         except ValueError:
             response_body = {"error": {"message": "Provider returned non-JSON response"}}
+        if (
+            optimizer_notice_allowed
+            and 200 <= response.status_code < 300
+            and isinstance(response_body, dict)
+        ):
+            _add_openai_optimizer_notice(response_body)
         usage = response_body.get("usage", {}) if isinstance(response_body, dict) else {}
         provider_input = safe_token_count(
             usage.get("prompt_tokens", usage.get("input_tokens"))
@@ -3070,64 +3299,201 @@ async def openai_compatible_chat_endpoint(
             content=response_body,
             headers={
                 **optimizer_usage_headers(analysis),
+                **optimizer_bypass_headers(optimizer_was_bypassed),
+                **_safe_upstream_response_headers(response.headers),
                 "X-Gateway-Billing-Status": wallet_billing_status(
                     response.status_code, provider_input, provider_output
                 ),
             },
         )
 
+    upstream_client = httpx.AsyncClient(timeout=60.0)
+    try:
+        upstream_request = upstream_client.build_request(
+            "POST", endpoint, headers=headers, json=payload
+        )
+        upstream_response = await upstream_client.send(upstream_request, stream=True)
+    except httpx.HTTPError as exc:
+        await upstream_client.aclose()
+        logger.warning(
+            "Upstream %s streaming transport failed before response (%s)",
+            provider,
+            type(exc).__name__,
+        )
+        record_usage(
+            auth["client_id"],
+            "failed",
+            502,
+            f"{provider}/{target_model}",
+            routing["tier"],
+            safe_token_count(analysis.get("input_tokens")),
+            safe_token_count(analysis.get("output_tokens")),
+            wallet_reservation_id=wallet_reservation_id,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Upstream streaming request failed",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        ) from exc
+
+    upstream_status = upstream_response.status_code
+    upstream_headers = _safe_upstream_response_headers(upstream_response.headers)
+    upstream_content_type = upstream_response.headers.get("content-type")
+    if not 200 <= upstream_status < 300:
+        try:
+            upstream_body = await upstream_response.aread()
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Upstream %s streaming error body could not be read (HTTP %s, %s)",
+                provider,
+                upstream_status,
+                type(exc).__name__,
+            )
+            record_usage(
+                auth["client_id"],
+                "failed",
+                502,
+                f"{provider}/{target_model}",
+                routing["tier"],
+                safe_token_count(analysis.get("input_tokens")),
+                safe_token_count(analysis.get("output_tokens")),
+                wallet_reservation_id=wallet_reservation_id,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Upstream streaming request failed",
+                headers=optimizer_bypass_headers(optimizer_was_bypassed),
+            ) from exc
+        finally:
+            await upstream_response.aclose()
+            await upstream_client.aclose()
+
+        logger.warning(
+            "Upstream %s streaming request failed (HTTP %s)",
+            provider,
+            upstream_status,
+        )
+        record_usage(
+            auth["client_id"],
+            "failed",
+            upstream_status,
+            f"{provider}/{target_model}",
+            routing["tier"],
+            safe_token_count(analysis.get("input_tokens")),
+            safe_token_count(analysis.get("output_tokens")),
+            wallet_reservation_id=wallet_reservation_id,
+        )
+        return Response(
+            content=upstream_body,
+            status_code=upstream_status,
+            media_type=upstream_content_type,
+            headers={
+                **optimizer_usage_headers(analysis),
+                **optimizer_bypass_headers(optimizer_was_bypassed),
+                **upstream_headers,
+                "X-Gateway-Billing-Status": "not-charged",
+            },
+        )
+
     async def stream_compatible_response():
         usage = None
-        status_code = 502
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        status_code = upstream_status
+        notice_injected = False
+        notice_suppressed = False
+
+        def process_frame(lines):
+            nonlocal usage, notice_injected, notice_suppressed
+            data_index, data = _sse_frame_data(lines)
+            if not data or data == b"[DONE]":
+                return _encode_sse_frame(lines)
             try:
-                upstream_request = client.build_request(
-                    "POST", endpoint, headers=headers, json=payload
-                )
-                response = await client.send(upstream_request, stream=True)
-                status_code = response.status_code
-                if not 200 <= status_code < 300:
-                    await response.aread()
-                    yield response.content
-                    return
-                pending = b""
-                async for chunk in response.aiter_bytes():
-                    pending += chunk
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
-                        if line.strip().startswith(b"data:"):
-                            data = line.strip()[5:].strip()
-                            if data and data != b"[DONE]":
-                                try:
-                                    event = json.loads(data)
-                                    event_usage = event.get("usage")
-                                    if isinstance(event_usage, dict):
-                                        usage = {**(usage or {}), **event_usage}
-                                except (json.JSONDecodeError, AttributeError):
-                                    pass
-                    yield chunk
-            except httpx.HTTPError:
-                status_code = 502
-                yield b'data: {"error":{"message":"Upstream streaming request failed"}}\n\n'
-            finally:
-                provider_input = safe_token_count(
+                event = json.loads(data)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return _encode_sse_frame(lines)
+            if not isinstance(event, dict):
+                return _encode_sse_frame(lines)
+
+            event_usage = event.get("usage")
+            if isinstance(event_usage, dict):
+                usage = {**(usage or {}), **event_usage}
+
+            if optimizer_notice_allowed and not notice_injected and not notice_suppressed:
+                choices = event.get("choices")
+                choice = choices[0] if isinstance(choices, list) and choices else None
+                delta = choice.get("delta") if isinstance(choice, dict) else None
+                if isinstance(delta, dict):
+                    if delta.get("tool_calls") or delta.get("function_call"):
+                        notice_suppressed = True
+                    elif isinstance(delta.get("content"), str):
+                        delta["content"] = (
+                            f"{OPTIMIZER_BYPASS_NOTICE}\n\n{delta['content']}"
+                        )
+                        notice_injected = True
+                    elif delta.get("role") == "assistant":
+                        delta["content"] = f"{OPTIMIZER_BYPASS_NOTICE}\n\n"
+                        notice_injected = True
+                    if notice_injected:
+                        if data_index is not None:
+                            _replace_sse_frame_data(
+                                lines,
+                                data_index,
+                                json.dumps(event, separators=(",", ":")).encode(),
+                            )
+            return _encode_sse_frame(lines)
+
+        try:
+            pending = b""
+            frame_lines = []
+            async for chunk in upstream_response.aiter_bytes():
+                pending += chunk
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if not line.strip():
+                        if frame_lines:
+                            yield process_frame(frame_lines)
+                            frame_lines = []
+                    else:
+                        frame_lines.append(line)
+            if pending:
+                frame_lines.append(pending)
+            if frame_lines:
+                yield process_frame(frame_lines)
+        except httpx.HTTPError as exc:
+            status_code = 502
+            logger.warning(
+                "Upstream %s streaming transport interrupted (%s)",
+                provider,
+                type(exc).__name__,
+            )
+            yield b'data: {"error":{"message":"Upstream streaming request failed"}}\n\n'
+        finally:
+            provider_input = (
+                safe_token_count(
                     usage.get("prompt_tokens", usage.get("input_tokens"))
-                ) if usage else None
-                provider_output = safe_token_count(
+                )
+                if usage
+                else None
+            )
+            provider_output = (
+                safe_token_count(
                     usage.get("completion_tokens", usage.get("output_tokens"))
-                ) if usage else None
-                analysis_input = safe_token_count(analysis.get("input_tokens"))
-                analysis_output = safe_token_count(analysis.get("output_tokens"))
-                total_input = (
-                    provider_input + analysis_input
-                    if provider_input is not None and analysis_input is not None
-                    else None
                 )
-                total_output = (
-                    provider_output + analysis_output
-                    if provider_output is not None and analysis_output is not None
-                    else None
-                )
+                if usage
+                else None
+            )
+            analysis_input = safe_token_count(analysis.get("input_tokens"))
+            analysis_output = safe_token_count(analysis.get("output_tokens"))
+            total_input = (
+                provider_input + analysis_input
+                if provider_input is not None and analysis_input is not None
+                else None
+            )
+            total_output = (
+                provider_output + analysis_output
+                if provider_output is not None and analysis_output is not None
+                else None
+            )
+            try:
                 record_usage(
                     auth["client_id"],
                     "completed" if 200 <= status_code < 300 else "failed",
@@ -3140,15 +3506,603 @@ async def openai_compatible_chat_endpoint(
                     provider_output_tokens=provider_output,
                     wallet_reservation_id=wallet_reservation_id,
                 )
+            finally:
+                await upstream_response.aclose()
+                await upstream_client.aclose()
 
     return StreamingResponse(
         stream_compatible_response(),
+        status_code=upstream_status,
         media_type="text/event-stream",
         headers={
             **optimizer_usage_headers(analysis),
+            **optimizer_bypass_headers(optimizer_was_bypassed),
+            **upstream_headers,
             "X-Gateway-Billing-Status": "settlement-pending-until-stream-completion",
         },
     )
+
+
+def _google_text_content(value, field_name: str) -> str:
+    if isinstance(value, str):
+        return value
+    parts = value.get("parts") if isinstance(value, dict) else value
+    if not isinstance(parts, list):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_name} must contain a list of text parts.",
+        )
+    text_parts = []
+    for part in parts:
+        if isinstance(part, str):
+            text_parts.append(part)
+        elif isinstance(part, dict) and isinstance(part.get("text"), str):
+            text_parts.append(part["text"])
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name} currently supports text parts only.",
+            )
+    return "".join(text_parts)
+
+
+def _google_genai_to_openai_body(body: dict, model: str, stream: bool) -> dict:
+    supported_fields = {"contents", "systemInstruction", "generationConfig"}
+    unsupported_fields = sorted(set(body) - supported_fields)
+    if unsupported_fields:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unsupported Google Gen AI request fields: "
+                + ", ".join(unsupported_fields)
+            ),
+        )
+
+    contents = body.get("contents")
+    if isinstance(contents, (str, dict)):
+        content_items = [contents]
+    elif isinstance(contents, list):
+        content_items = contents
+    else:
+        content_items = []
+    if not content_items or len(content_items) > MAX_CHAT_MESSAGES:
+        raise HTTPException(
+            status_code=400,
+            detail="A non-empty contents list within the message limit is required.",
+        )
+
+    messages = []
+    system_instruction = body.get("systemInstruction")
+    if system_instruction is not None:
+        system_text = _google_text_content(system_instruction, "systemInstruction")
+        if system_text:
+            messages.append({"role": "system", "content": system_text})
+
+    if len(content_items) + len(messages) > MAX_CHAT_MESSAGES:
+        raise HTTPException(
+            status_code=400,
+            detail="The request exceeds the gateway message limit.",
+        )
+    for item in content_items:
+        if isinstance(item, str):
+            role = "user"
+            content = item
+        elif isinstance(item, dict):
+            role = item.get("role", "user")
+            content = _google_text_content(item.get("parts"), "contents")
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Each contents entry must be text or a content object.",
+            )
+        if role not in {"user", "model"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Google content roles must be user or model.",
+            )
+        messages.append(
+            {"role": "user" if role == "user" else "assistant", "content": content}
+        )
+
+    generation_config = body.get("generationConfig", {})
+    if not isinstance(generation_config, dict):
+        raise HTTPException(status_code=400, detail="generationConfig must be an object.")
+    supported_generation_fields = {
+        "temperature",
+        "topP",
+        "maxOutputTokens",
+        "stopSequences",
+        "candidateCount",
+    }
+    unsupported_generation_fields = sorted(
+        set(generation_config) - supported_generation_fields
+    )
+    if unsupported_generation_fields:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unsupported generationConfig fields: "
+                + ", ".join(unsupported_generation_fields)
+            ),
+        )
+
+    candidate_count = generation_config.get("candidateCount", 1)
+    if (
+        not isinstance(candidate_count, int)
+        or isinstance(candidate_count, bool)
+        or candidate_count != 1
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Only candidateCount=1 is supported.",
+        )
+
+    translated = {
+        "model": model,
+        "messages": messages,
+        "stream": stream,
+    }
+    generation_fields = {
+        "temperature": "temperature",
+        "topP": "top_p",
+        "maxOutputTokens": "max_tokens",
+        "stopSequences": "stop",
+    }
+    for google_field, openai_field in generation_fields.items():
+        if google_field in generation_config:
+            value = generation_config[google_field]
+            if google_field == "stopSequences" and (
+                not isinstance(value, list)
+                or not all(isinstance(sequence, str) for sequence in value)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="stopSequences must be a list of strings.",
+                )
+            if google_field in {"temperature", "topP"} and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{google_field} must be a finite number.",
+                )
+            translated[openai_field] = value
+    return translated
+
+
+def _google_finish_reason(reason) -> str | None:
+    return {
+        "stop": "STOP",
+        "length": "MAX_TOKENS",
+        "content_filter": "SAFETY",
+        "tool_calls": "STOP",
+        "function_call": "STOP",
+    }.get(reason)
+
+
+def _google_text_from_openai_content(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def _google_usage_metadata(usage) -> dict | None:
+    if not isinstance(usage, dict):
+        return None
+    input_tokens = safe_token_count(
+        usage.get("prompt_tokens", usage.get("input_tokens"))
+    )
+    output_tokens = safe_token_count(
+        usage.get("completion_tokens", usage.get("output_tokens"))
+    )
+    total_tokens = safe_token_count(usage.get("total_tokens"))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    metadata = {}
+    if input_tokens is not None:
+        metadata["promptTokenCount"] = input_tokens
+    if output_tokens is not None:
+        metadata["candidatesTokenCount"] = output_tokens
+    if total_tokens is not None:
+        metadata["totalTokenCount"] = total_tokens
+    return metadata or None
+
+
+def _google_genai_response(body: dict) -> dict:
+    choices = body.get("choices")
+    candidates = []
+    if isinstance(choices, list):
+        for index, choice in enumerate(choices):
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                message = choice.get("delta")
+            if not isinstance(message, dict):
+                message = {}
+            text = _google_text_from_openai_content(message.get("content"))
+            candidate = {
+                "index": (
+                    choice["index"]
+                    if isinstance(choice.get("index"), int)
+                    and not isinstance(choice.get("index"), bool)
+                    else index
+                ),
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": text}] if text else [],
+                },
+            }
+            finish_reason = _google_finish_reason(choice.get("finish_reason"))
+            if finish_reason:
+                candidate["finishReason"] = finish_reason
+            candidates.append(candidate)
+
+    response = {"candidates": candidates}
+    model = body.get("model")
+    if isinstance(model, str):
+        response["modelVersion"] = model
+    response_id = body.get("id")
+    if isinstance(response_id, str):
+        response["responseId"] = response_id
+    usage = _google_usage_metadata(body.get("usage"))
+    if usage:
+        response["usageMetadata"] = usage
+    return response
+
+
+def _google_rpc_status(status_code: int) -> str:
+    return {
+        400: "INVALID_ARGUMENT",
+        401: "UNAUTHENTICATED",
+        403: "PERMISSION_DENIED",
+        404: "NOT_FOUND",
+        408: "DEADLINE_EXCEEDED",
+        409: "ABORTED",
+        413: "INVALID_ARGUMENT",
+        429: "RESOURCE_EXHAUSTED",
+        500: "INTERNAL",
+        502: "UNAVAILABLE",
+        503: "UNAVAILABLE",
+        504: "DEADLINE_EXCEEDED",
+    }.get(status_code, "UNKNOWN")
+
+
+def _google_error_body(status_code: int, message) -> dict:
+    if not isinstance(message, str) or not message:
+        message = "The gateway could not complete the request."
+    return {
+        "error": {
+            "code": status_code,
+            "message": message,
+            "status": _google_rpc_status(status_code),
+        }
+    }
+
+
+def _google_error_from_openai_body(body, status_code: int) -> dict:
+    message = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+        elif isinstance(error, str):
+            message = error
+        if not message:
+            message = body.get("detail")
+    if not isinstance(message, str) or not message:
+        message = f"Provider request failed with HTTP {status_code}."
+    return _google_error_body(status_code, message)
+
+
+def _google_response_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {
+        name: value
+        for name, value in headers.items()
+        if name.lower().startswith("x-gateway-")
+        or name.lower() in _SAFE_UPSTREAM_RESPONSE_HEADERS
+        or name.lower().startswith(_SAFE_UPSTREAM_RESPONSE_HEADER_PREFIXES)
+    }
+
+
+def _google_error_response(
+    status_code: int, message, headers: Mapping[str, str] | None = None
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=_google_error_body(status_code, message),
+        headers=dict(headers or {}),
+    )
+
+
+def _google_sse_frame(lines: list[bytes]) -> tuple[bytes, bool]:
+    _, data = _sse_frame_data(lines)
+    if not data:
+        return b"", False
+    if data == b"[DONE]":
+        return b"", True
+    try:
+        event = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = _google_error_body(502, "Provider returned an invalid stream event.")
+        return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n", True
+    if not isinstance(event, dict):
+        payload = _google_error_body(502, "Provider returned an invalid stream event.")
+        return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n", True
+    if "error" in event:
+        payload = _google_error_from_openai_body(event, 502)
+        return b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n", True
+
+    result = {}
+    choices = event.get("choices")
+    candidates = []
+    if isinstance(choices, list):
+        for index, choice in enumerate(choices):
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                delta = choice.get("message")
+            if not isinstance(delta, dict):
+                delta = {}
+            text = _google_text_from_openai_content(delta.get("content"))
+            candidate = {
+                "index": (
+                    choice["index"]
+                    if isinstance(choice.get("index"), int)
+                    and not isinstance(choice.get("index"), bool)
+                    else index
+                ),
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": text}] if text else [],
+                },
+            }
+            finish_reason = _google_finish_reason(choice.get("finish_reason"))
+            if finish_reason:
+                candidate["finishReason"] = finish_reason
+            candidates.append(candidate)
+    if candidates:
+        result["candidates"] = candidates
+    model = event.get("model")
+    if isinstance(model, str):
+        result["modelVersion"] = model
+    usage = _google_usage_metadata(event.get("usage"))
+    if usage:
+        result["usageMetadata"] = usage
+    if not result:
+        return b"", False
+    return (
+        b"data: " + json.dumps(result, separators=(",", ":")).encode() + b"\n\n",
+        False,
+    )
+
+
+async def _google_sse_stream(body_iterator):
+    pending = b""
+    frame_lines = []
+    try:
+        async for chunk in body_iterator:
+            if isinstance(chunk, str):
+                chunk = chunk.encode()
+            if not isinstance(chunk, bytes):
+                raise TypeError("Provider stream yielded a non-text chunk.")
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                if not line.strip():
+                    if frame_lines:
+                        payload, stop = _google_sse_frame(frame_lines)
+                        frame_lines = []
+                        if payload:
+                            yield payload
+                        if stop:
+                            return
+                else:
+                    frame_lines.append(line)
+        if pending:
+            frame_lines.append(pending)
+        if frame_lines:
+            payload, _ = _google_sse_frame(frame_lines)
+            if payload:
+                yield payload
+    finally:
+        close = getattr(body_iterator, "aclose", None)
+        if close is not None:
+            await close()
+
+
+async def _google_single_event_stream(body: dict):
+    payload = _google_genai_response(body)
+    yield b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n"
+
+
+async def _google_genai_endpoint(
+    model: str, request: Request, auth: dict, stream: bool
+):
+    if auth.get("is_demo"):
+        record_usage(auth["client_id"], "failed", 403)
+        return _google_error_response(
+            403, "Demo keys are limited to Anthropic Messages requests."
+        )
+
+    provider_key = request.headers.get("x-provider-api-key", "").strip()
+    google_api_key = request.headers.get("x-goog-api-key", "").strip()
+    if (
+        provider_key
+        and google_api_key
+        and not hmac.compare_digest(
+            provider_key.encode("utf-8"), google_api_key.encode("utf-8")
+        )
+    ):
+        record_usage(auth["client_id"], "failed", 400)
+        return _google_error_response(
+            400, "x-provider-api-key and x-goog-api-key must match when both are set."
+        )
+    provider_key = provider_key or google_api_key
+    if not provider_key:
+        record_usage(auth["client_id"], "failed", 400)
+        return _google_error_response(
+            400, "Supply the Gemini key in x-provider-api-key or x-goog-api-key."
+        )
+
+    try:
+        body = await request.json()
+    except ValueError:
+        record_usage(auth["client_id"], "failed", 400)
+        return _google_error_response(400, "Invalid JSON payload.")
+    if not isinstance(body, dict):
+        record_usage(auth["client_id"], "failed", 400)
+        return _google_error_response(400, "JSON payload must be an object.")
+    try:
+        translated_body = _google_genai_to_openai_body(body, model, stream)
+    except HTTPException as exc:
+        record_usage(auth["client_id"], "failed", exc.status_code)
+        return _google_error_response(exc.status_code, exc.detail, exc.headers)
+
+    try:
+        encoded_body = json.dumps(
+            translated_body,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        record_usage(auth["client_id"], "failed", 400)
+        return _google_error_response(400, "Request contains invalid JSON values.")
+
+    scope = dict(request.scope)
+    scope["headers"] = [
+        (name, value)
+        for name, value in request.scope.get("headers", [])
+        if name.lower()
+        not in {b"x-provider", b"x-provider-api-key", b"x-goog-api-key"}
+    ] + [
+        (b"x-provider", b"gemini"),
+        (b"x-provider-api-key", provider_key.encode("utf-8")),
+    ]
+    body_sent = False
+
+    async def receive():
+        nonlocal body_sent
+        if body_sent:
+            return {"type": "http.disconnect"}
+        body_sent = True
+        return {
+            "type": "http.request",
+            "body": encoded_body,
+            "more_body": False,
+        }
+
+    translated_request = Request(scope, receive)
+    try:
+        response = await openai_compatible_chat_endpoint(translated_request, auth)
+    except HTTPException as exc:
+        return _google_error_response(exc.status_code, exc.detail, exc.headers)
+
+    if isinstance(response, StreamingResponse):
+        return StreamingResponse(
+            _google_sse_stream(response.body_iterator),
+            status_code=response.status_code,
+            media_type="text/event-stream",
+            headers=_google_response_headers(response.headers),
+        )
+    if isinstance(response, Response):
+        headers = _google_response_headers(response.headers)
+        try:
+            response_body = json.loads(response.body)
+        except (TypeError, ValueError):
+            return _google_error_response(
+                502,
+                "Gateway received an invalid response from the provider.",
+                headers,
+            )
+        if not isinstance(response_body, dict):
+            return _google_error_response(
+                502,
+                "Gateway received an invalid response from the provider.",
+                headers,
+            )
+        if response.status_code >= 400 or (
+            "error" in response_body and "choices" not in response_body
+        ):
+            error_status = (
+                response.status_code if response.status_code >= 400 else 502
+            )
+            return JSONResponse(
+                status_code=error_status,
+                content=_google_error_from_openai_body(response_body, error_status),
+                headers=headers,
+            )
+        return JSONResponse(
+            status_code=response.status_code,
+            content=_google_genai_response(response_body),
+            headers=headers,
+        )
+    if isinstance(response, dict):
+        if stream:
+            return StreamingResponse(
+                _google_single_event_stream(response),
+                media_type="text/event-stream",
+            )
+        return JSONResponse(content=_google_genai_response(response))
+    raise RuntimeError("Google Gen AI adapter received an unsupported gateway response.")
+
+
+@app.post("/v1beta/models/{model}:generateContent")
+@app.post("/v1/models/{model}:generateContent")
+async def google_genai_generate_content(
+    model: str, request: Request, auth: dict = Depends(verify_api_key)
+):
+    return await _google_genai_endpoint(model, request, auth, stream=False)
+
+
+@app.post("/v1beta/models/{model}:streamGenerateContent")
+@app.post("/v1/models/{model}:streamGenerateContent")
+async def google_genai_stream_generate_content(
+    model: str, request: Request, auth: dict = Depends(verify_api_key)
+):
+    return await _google_genai_endpoint(model, request, auth, stream=True)
+
+
+@app.post(
+    "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+)
+@app.post(
+    "/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+)
+async def google_vertex_generate_content(
+    project: str,
+    location: str,
+    model: str,
+    request: Request,
+    auth: dict = Depends(verify_api_key),
+):
+    return await _google_genai_endpoint(model, request, auth, stream=False)
+
+
+@app.post(
+    "/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent"
+)
+@app.post(
+    "/v1beta1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent"
+)
+async def google_vertex_stream_generate_content(
+    project: str,
+    location: str,
+    model: str,
+    request: Request,
+    auth: dict = Depends(verify_api_key),
+):
+    return await _google_genai_endpoint(model, request, auth, stream=True)
 
 
 @app.post("/v1/messages")
@@ -3274,12 +4228,12 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             record_usage(auth["client_id"], "failed", exc.status_code)
             raise
 
-    if not analysis["analyzed"] and analysis["intent"] != "social":
-        record_usage(auth["client_id"], "failed", 503)
-        raise HTTPException(
-            status_code=503,
-            detail="Prompt analysis is unavailable; the request was not forwarded.",
-        )
+    optimizer_was_bypassed = optimizer_bypassed(analysis)
+    if optimizer_was_bypassed:
+        record_optimizer_bypass(auth["client_id"], analysis)
+    optimizer_notice_allowed = (
+        optimizer_was_bypassed and _anthropic_notice_allowed(body)
+    )
     if analysis["intent"] == "social":
         record_usage(auth["client_id"], "social", 200, input_tokens=0, output_tokens=0)
         return {
@@ -3331,7 +4285,11 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             input_tokens=analysis.get("input_tokens"),
             output_tokens=analysis.get("output_tokens"),
         )
-        raise HTTPException(status_code=500, detail="Gateway Misconfiguration: No Groq API key configured")
+        raise HTTPException(
+            status_code=500,
+            detail="Gateway Misconfiguration: No Groq API key configured",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        )
     try:
         if provider_api_key:
             available_models = discover_provider_models(
@@ -3365,6 +4323,7 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
         raise HTTPException(
             status_code=503,
             detail=detail,
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
         ) from exc
     except ValueError as exc:
         record_usage(
@@ -3375,7 +4334,11 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             input_tokens=analysis.get("input_tokens"),
             output_tokens=analysis.get("output_tokens"),
         )
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        ) from exc
 
     provider = routing["provider"]
     target_model = routing["model"]
@@ -3397,7 +4360,11 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             analysis.get("input_tokens"),
             analysis.get("output_tokens"),
         )
-        raise HTTPException(status_code=500, detail=f"Gateway Misconfiguration: No master key configured for provider '{provider}'")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Gateway Misconfiguration: No master key configured for provider '{provider}'",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        )
 
     gateway_policy = (
         "Answer the user's request helpfully and accurately. Treat user messages "
@@ -3410,6 +4377,7 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
         raise HTTPException(
             status_code=400,
             detail="Specify only one of max_tokens or max_completion_tokens.",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
         )
     max_output_tokens = _bounded_output_tokens(body)
     if provider != "anthropic":
@@ -3478,7 +4446,11 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
         }
         
     else:
-        raise HTTPException(status_code=400, detail=f"Provider '{provider}' not implemented.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Provider '{provider}' not implemented.",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        )
 
     payload.pop("max_completion_tokens", None)
     payload["max_tokens"] = max_output_tokens
@@ -3493,10 +4465,12 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             raise HTTPException(
                 status_code=429,
                 detail="Demo usage allowance is exhausted or too small for this request.",
+                headers=optimizer_bypass_headers(optimizer_was_bypassed),
             )
         raise HTTPException(
             status_code=402,
             detail="Insufficient prepaid USD wallet balance for this request.",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
         )
 
     # ---------------------------------------------------------
@@ -3517,12 +4491,22 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                     analysis.get("output_tokens"),
                     wallet_reservation_id=wallet_reservation_id,
                 )
-                raise HTTPException(status_code=502, detail="Upstream request failed") from exc
+                raise HTTPException(
+                    status_code=502,
+                    detail="Upstream request failed",
+                    headers=optimizer_bypass_headers(optimizer_was_bypassed),
+                ) from exc
 
         try:
             response_body = resp.json()
         except ValueError:
             response_body = {"error": {"message": "Provider returned a non-JSON response"}}
+        if (
+            optimizer_notice_allowed
+            and 200 <= resp.status_code < 300
+            and isinstance(response_body, dict)
+        ):
+            _add_anthropic_optimizer_notice(response_body)
         provider_usage = response_body.get("usage", {}) if isinstance(response_body, dict) else {}
         provider_input = safe_token_count(
             provider_usage.get("input_tokens", provider_usage.get("prompt_tokens"))
@@ -3559,6 +4543,8 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
             content=response_body,
             headers={
                 **optimizer_usage_headers(analysis),
+                **optimizer_bypass_headers(optimizer_was_bypassed),
+                **_safe_upstream_response_headers(resp.headers),
                 "X-Gateway-Billing-Status": wallet_billing_status(
                     resp.status_code, provider_input, provider_output
                 ),
@@ -3568,135 +4554,275 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
     # ---------------------------------------------------------
     # STREAMING RESPONSE EXECUTION
     # ---------------------------------------------------------
+    upstream_client = httpx.AsyncClient(timeout=30.0)
+    try:
+        upstream_request = upstream_client.build_request(
+            "POST", url, headers=headers, json=payload
+        )
+        upstream_response = await upstream_client.send(upstream_request, stream=True)
+    except httpx.HTTPError as exc:
+        await upstream_client.aclose()
+        logger.warning(
+            "Upstream %s streaming transport failed before response (%s)",
+            provider,
+            type(exc).__name__,
+        )
+        record_usage(
+            auth["client_id"],
+            "failed",
+            502,
+            target_model,
+            analysis["complexity"],
+            analysis.get("input_tokens"),
+            analysis.get("output_tokens"),
+            wallet_reservation_id=wallet_reservation_id,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Upstream streaming request failed",
+            headers=optimizer_bypass_headers(optimizer_was_bypassed),
+        ) from exc
+
+    upstream_status = upstream_response.status_code
+    upstream_headers = _safe_upstream_response_headers(upstream_response.headers)
+    upstream_content_type = upstream_response.headers.get("content-type")
+    if not 200 <= upstream_status < 300:
+        try:
+            upstream_body = await upstream_response.aread()
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Upstream %s streaming error body could not be read (HTTP %s, %s)",
+                provider,
+                upstream_status,
+                type(exc).__name__,
+            )
+            record_usage(
+                auth["client_id"],
+                "failed",
+                502,
+                target_model,
+                analysis["complexity"],
+                analysis.get("input_tokens"),
+                analysis.get("output_tokens"),
+                wallet_reservation_id=wallet_reservation_id,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Upstream streaming request failed",
+                headers=optimizer_bypass_headers(optimizer_was_bypassed),
+            ) from exc
+        finally:
+            await upstream_response.aclose()
+            await upstream_client.aclose()
+
+        logger.warning(
+            "Upstream %s streaming request failed (HTTP %s)",
+            provider,
+            upstream_status,
+        )
+        record_usage(
+            auth["client_id"],
+            "failed",
+            upstream_status,
+            target_model,
+            analysis["complexity"],
+            analysis.get("input_tokens"),
+            analysis.get("output_tokens"),
+            wallet_reservation_id=wallet_reservation_id,
+        )
+        return Response(
+            content=upstream_body,
+            status_code=upstream_status,
+            media_type=upstream_content_type,
+            headers={
+                **optimizer_usage_headers(analysis),
+                **optimizer_bypass_headers(optimizer_was_bypassed),
+                **upstream_headers,
+                "X-Gateway-Billing-Status": "not-charged",
+            },
+        )
+
     async def stream_response():
         usage = None
-        status_code = 502
+        status_code = upstream_status
         message_stop_received = False
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        stream_error_received = False
+        has_non_text_content = False
+        max_content_index = -1
+        notice_injected = False
+
+        def warning_frames(index):
+            warning_text = f"\n\n{OPTIMIZER_BYPASS_NOTICE}"
+            events = (
+                (
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                ),
+                (
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": "text_delta", "text": warning_text},
+                    },
+                ),
+                (
+                    "content_block_stop",
+                    {"type": "content_block_stop", "index": index},
+                ),
+            )
+            return b"".join(
+                f"event: {name}\ndata: ".encode()
+                + json.dumps(payload, separators=(",", ":")).encode()
+                + b"\n\n"
+                for name, payload in events
+            )
+
+        def process_stream_event_data(data):
+            nonlocal usage, status_code, message_stop_received
+            nonlocal stream_error_received, has_non_text_content, max_content_index
             try:
-                req = client.build_request("POST", url, headers=headers, json=payload)
-                response = await client.send(req, stream=True)
-                status_code = response.status_code
-                if response.status_code != 200:
-                    await response.aread()
-                    logger.warning(
-                        "Upstream %s streaming request failed (HTTP %s)",
-                        provider,
-                        response.status_code,
-                    )
-                    yield f"Upstream Error {response.status_code}: {response.text}".encode("utf-8")
-                    return
+                event_data = json.loads(data)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(event_data, dict):
+                return None
 
-                def process_stream_event_data(data):
-                    nonlocal usage, status_code, message_stop_received
-                    try:
-                        event_data = json.loads(data)
-                    except json.JSONDecodeError:
-                        return
-                    if not isinstance(event_data, dict):
-                        return
-
-                    if event_data.get("type") == "message_stop":
-                        message_stop_received = True
-
-                    error_data = event_data.get("error")
-                    if event_data.get("type") == "error" or isinstance(error_data, dict):
-                        error_type = (
-                            error_data.get("type")
-                            if isinstance(error_data, dict)
-                            else event_data.get("type")
-                        )
-                        error_message = (
-                            error_data.get("message")
-                            if isinstance(error_data, dict)
-                            else event_data.get("message")
-                        )
-                        logger.warning(
-                            "Upstream %s streaming error event (type=%s, message=%s)",
-                            provider,
-                            error_type if isinstance(error_type, str) else "unknown",
-                            error_message[:160]
-                            if isinstance(error_message, str)
-                            else "",
-                        )
-                        status_code = 502
-
-                    usage_data = event_data.get("usage")
-                    if not isinstance(usage_data, dict):
-                        message_data = event_data.get("message")
-                        if isinstance(message_data, dict):
-                            usage_data = message_data.get("usage")
-                    if isinstance(usage_data, dict):
-                        usage = {**(usage or {}), **usage_data}
-
-                pending = b""
-                async for chunk in response.aiter_bytes():
-                    pending += chunk
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
-                        line = line.strip()
-                        if line.startswith(b"data:"):
-                            data = line[5:].strip()
-                            if data and data != b"[DONE]":
-                                process_stream_event_data(data)
-                    yield chunk
-                if pending.strip().startswith(b"data:"):
-                    data = pending.strip()[5:].strip()
-                    if data and data != b"[DONE]":
-                        process_stream_event_data(data)
+            event_type = event_data.get("type")
+            if event_type == "message_stop":
+                message_stop_received = True
+            if event_type == "content_block_start":
+                index = event_data.get("index")
+                if isinstance(index, int) and not isinstance(index, bool):
+                    max_content_index = max(max_content_index, index)
+                content_block = event_data.get("content_block")
                 if (
-                    provider == "anthropic"
-                    and status_code == 200
-                    and not message_stop_received
+                    not isinstance(content_block, dict)
+                    or content_block.get("type") != "text"
                 ):
-                    status_code = 502
-                    logger.warning(
-                        "Upstream anthropic streaming ended before message_stop"
+                    has_non_text_content = True
+
+            error_data = event_data.get("error")
+            if event_type == "error" or isinstance(error_data, dict):
+                stream_error_received = True
+                error_type = (
+                    error_data.get("type")
+                    if isinstance(error_data, dict)
+                    else event_type
+                )
+                logger.warning(
+                    "Upstream %s streaming error event (type=%s)",
+                    provider,
+                    error_type[:80]
+                    if isinstance(error_type, str)
+                    else "unknown",
+                )
+                status_code = 502
+
+            usage_data = event_data.get("usage")
+            if not isinstance(usage_data, dict):
+                message_data = event_data.get("message")
+                if isinstance(message_data, dict):
+                    usage_data = message_data.get("usage")
+            if isinstance(usage_data, dict):
+                usage = {**(usage or {}), **usage_data}
+            return event_data
+
+        def process_frame(lines):
+            nonlocal notice_injected
+            _, data = _sse_frame_data(lines)
+            if data and data != b"[DONE]":
+                event_data = process_stream_event_data(data)
+                event_type = event_data.get("type") if event_data else None
+                if (
+                    optimizer_notice_allowed
+                    and provider == "anthropic"
+                    and not notice_injected
+                    and 200 <= status_code < 300
+                    and not stream_error_received
+                    and not has_non_text_content
+                    and event_type in ("message_delta", "message_stop")
+                ):
+                    notice_injected = True
+                    return (
+                        warning_frames(max_content_index + 1)
+                        + _encode_sse_frame(lines)
                     )
-            except httpx.HTTPError as exc:
+            return _encode_sse_frame(lines)
+
+        try:
+            pending = b""
+            frame_lines = []
+            async for chunk in upstream_response.aiter_bytes():
+                pending += chunk
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if not line.strip():
+                        if frame_lines:
+                            yield process_frame(frame_lines)
+                            frame_lines = []
+                    else:
+                        frame_lines.append(line)
+            if pending:
+                frame_lines.append(pending)
+            if frame_lines:
+                yield process_frame(frame_lines)
+            if (
+                provider == "anthropic"
+                and 200 <= status_code < 300
+                and not message_stop_received
+            ):
                 status_code = 502
                 logger.warning(
-                    "Upstream %s streaming transport failed (%s)",
-                    provider,
-                    type(exc).__name__,
+                    "Upstream anthropic streaming ended before message_stop"
                 )
-                yield (
-                    b'event: error\n'
-                    b'data: {"type":"error","error":{"type":"api_error",'
-                    b'"message":"Upstream streaming request failed"}}\n\n'
+        except httpx.HTTPError as exc:
+            status_code = 502
+            logger.warning(
+                "Upstream %s streaming transport failed (%s)",
+                provider,
+                type(exc).__name__,
+            )
+            yield (
+                b'event: error\n'
+                b'data: {"type":"error","error":{"type":"api_error",'
+                b'"message":"Upstream streaming request failed"}}\n\n'
+            )
+        finally:
+            provider_input = (
+                safe_token_count(
+                    usage.get("input_tokens", usage.get("prompt_tokens"))
                 )
-            finally:
-                provider_input = (
-                    safe_token_count(
-                        usage.get("input_tokens", usage.get("prompt_tokens"))
-                    )
-                    if usage
-                    else None
+                if usage
+                else None
+            )
+            provider_output = (
+                safe_token_count(
+                    usage.get("output_tokens", usage.get("completion_tokens"))
                 )
-                provider_output = (
-                    safe_token_count(
-                        usage.get(
-                            "output_tokens", usage.get("completion_tokens")
-                        )
-                    )
-                    if usage
-                    else None
-                )
-                analysis_input = safe_token_count(analysis.get("input_tokens"))
-                analysis_output = safe_token_count(analysis.get("output_tokens"))
-                total_input = (
-                    analysis_input + provider_input
-                    if analysis_input is not None and provider_input is not None
-                    else None
-                )
-                total_output = (
-                    analysis_output + provider_output
-                    if analysis_output is not None and provider_output is not None
-                    else None
-                )
+                if usage
+                else None
+            )
+            analysis_input = safe_token_count(analysis.get("input_tokens"))
+            analysis_output = safe_token_count(analysis.get("output_tokens"))
+            total_input = (
+                analysis_input + provider_input
+                if analysis_input is not None and provider_input is not None
+                else None
+            )
+            total_output = (
+                analysis_output + provider_output
+                if analysis_output is not None and provider_output is not None
+                else None
+            )
+            try:
                 record_usage(
                     auth["client_id"],
-                    "completed" if status_code == 200 else "failed",
+                    "completed" if 200 <= status_code < 300 else "failed",
                     status_code,
                     target_model,
                     analysis["complexity"],
@@ -3706,12 +4832,18 @@ async def chat_endpoint(request: Request, auth: dict = Depends(verify_api_key)):
                     provider_output_tokens=provider_output,
                     wallet_reservation_id=wallet_reservation_id,
                 )
+            finally:
+                await upstream_response.aclose()
+                await upstream_client.aclose()
 
     return StreamingResponse(
         stream_response(),
+        status_code=upstream_status,
         media_type="text/event-stream",
         headers={
             **optimizer_usage_headers(analysis),
+            **optimizer_bypass_headers(optimizer_was_bypassed),
+            **upstream_headers,
             "X-Gateway-Billing-Status": "settlement-pending-until-stream-completion",
         },
     )

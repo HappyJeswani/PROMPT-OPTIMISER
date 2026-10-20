@@ -22,6 +22,15 @@ type Overview = {
     pending_topups: number;
   };
   optimizer_budget: { monthly_budget_usd: string | null; spent_usd: string; reserved_usd: string };
+  optimizer_bypasses_24h: {
+    count: number;
+    latest: {
+      at: string | null;
+      failure_type: string;
+      failure_stage: string;
+      status_code: number | null;
+    } | null;
+  };
   feedback_unresolved: number;
   models_30d: { model: string; requests: number; input_tokens: number; output_tokens: number }[];
   top_users_7d: { id: number; email: string; requests: number }[];
@@ -48,6 +57,10 @@ export default function OwnerOverviewPage() {
           <div className="analytics-card"><span>Billable usage (30d)</span><strong>{usd(data.money.billable_usage_30d_usd)}</strong></div>
           <div className="analytics-card"><span>Optimizer spend (month)</span><strong>{usd(data.optimizer_budget.spent_usd)}</strong><small>{data.optimizer_budget.monthly_budget_usd ? `budget ${usd(data.optimizer_budget.monthly_budget_usd)}` : "no budget set"}</small></div>
         </div>
+        {data.optimizer_bypasses_24h.count > 0 && <p className="account-error" role="alert">
+          Prompt optimization was bypassed for {data.optimizer_bypasses_24h.count} request(s) in the last 24 hours. Relay continued with the original prompts and fallback model routing.
+          {data.optimizer_bypasses_24h.latest && <> Latest: {data.optimizer_bypasses_24h.latest.failure_stage} ({data.optimizer_bypasses_24h.latest.failure_type}{data.optimizer_bypasses_24h.latest.status_code ? `, HTTP ${data.optimizer_bypasses_24h.latest.status_code}` : ""}) at {data.optimizer_bypasses_24h.latest.at ? new Date(data.optimizer_bypasses_24h.latest.at).toLocaleString() : "unknown time"}.</>}
+        </p>}
         <section className="account-panel">
           <div className="account-panel-heading"><h2>Requests, last 14 days</h2></div>
           <div className="owner-chart">{data.requests.series.map((day) => <div key={day.date} className="owner-bar" title={`${day.date}: ${day.requests} requests, ${day.errors} errors`}><i style={{ height: `${Math.max(2, (day.requests / max) * 100)}%` }} /><span>{day.date.slice(5)}</span></div>)}</div>

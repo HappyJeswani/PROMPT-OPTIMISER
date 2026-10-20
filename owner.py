@@ -23,6 +23,7 @@ from models import (
     GatewayEnterprisePlanPurchase,
     GatewayFeedback,
     GatewayFeedbackStatus,
+    GatewayOptimizerBypassEvent,
     GatewayOwnerAuditLog,
     GatewayPaddleTopUp,
     GatewayRateLimitOverride,
@@ -228,6 +229,22 @@ def overview(db, days: int = 14) -> dict:
         .one_or_none()
     )
     configured_budget = os.getenv("GROQ_OPTIMIZER_MONTHLY_BUDGET_USD", "").strip()
+    optimizer_bypass_since = now - timedelta(hours=24)
+    optimizer_bypass_count = (
+        db.query(func.count(GatewayOptimizerBypassEvent.id))
+        .filter(GatewayOptimizerBypassEvent.created_at >= optimizer_bypass_since)
+        .scalar()
+        or 0
+    )
+    latest_optimizer_bypass = (
+        db.query(GatewayOptimizerBypassEvent)
+        .filter(GatewayOptimizerBypassEvent.created_at >= optimizer_bypass_since)
+        .order_by(
+            GatewayOptimizerBypassEvent.created_at.desc(),
+            GatewayOptimizerBypassEvent.id.desc(),
+        )
+        .first()
+    )
 
     return {
         "users": {
@@ -270,6 +287,19 @@ def overview(db, days: int = 14) -> dict:
             "monthly_budget_usd": configured_budget or None,
             "spent_usd": _usd(budget.spent_nanos if budget else 0),
             "reserved_usd": _usd(budget.reserved_nanos if budget else 0),
+        },
+        "optimizer_bypasses_24h": {
+            "count": optimizer_bypass_count,
+            "latest": (
+                {
+                    "at": _iso(latest_optimizer_bypass.created_at),
+                    "failure_type": latest_optimizer_bypass.failure_type,
+                    "failure_stage": latest_optimizer_bypass.failure_stage,
+                    "status_code": latest_optimizer_bypass.status_code,
+                }
+                if latest_optimizer_bypass
+                else None
+            ),
         },
         "feedback_unresolved": _unresolved_feedback_count(db),
         "models_30d": model_breakdown(db),

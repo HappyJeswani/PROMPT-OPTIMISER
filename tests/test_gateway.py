@@ -22,6 +22,7 @@ from models import (
     GatewayAPIKey,
     GatewayChargeEstimate,
     GatewayRateLimitBucket,
+    GatewayOptimizerBypassEvent,
     GatewayUsageEvent,
     GatewayWallet,
     GatewayWalletReservation,
@@ -40,6 +41,7 @@ from models import (
 
 class FakeUpstreamResponse:
     status_code = 200
+    headers = {}
 
     @staticmethod
     def json():
@@ -52,6 +54,7 @@ class FakeUpstreamResponse:
 
 class FakeAnthropicUpstreamResponse:
     status_code = 200
+    headers = {}
 
     @staticmethod
     def json():
@@ -99,10 +102,14 @@ class FakeAnthropicAsyncClient(FakeAsyncClient):
 
 class FakeAnthropicStreamingResponse:
     status_code = 200
+    headers = {}
     text = ""
 
     async def aread(self):
         return b""
+
+    async def aclose(self):
+        return None
 
     async def aiter_bytes(self):
         yield (
@@ -119,6 +126,10 @@ class FakeAnthropicStreamingResponse:
 
 class FakeAnthropicStreamingIncompleteResponse:
     status_code = 200
+    headers = {}
+
+    async def aclose(self):
+        return None
 
     async def aiter_bytes(self):
         yield (
@@ -129,6 +140,10 @@ class FakeAnthropicStreamingIncompleteResponse:
 
 class FakeAnthropicStreamingErrorResponse:
     status_code = 200
+    headers = {}
+
+    async def aclose(self):
+        return None
 
     async def aiter_bytes(self):
         yield (
@@ -139,6 +154,10 @@ class FakeAnthropicStreamingErrorResponse:
 
 class FakeAnthropicStreamingInterruptedResponse:
     status_code = 200
+    headers = {}
+
+    async def aclose(self):
+        return None
 
     async def aiter_bytes(self):
         yield (
@@ -146,6 +165,23 @@ class FakeAnthropicStreamingInterruptedResponse:
             b'data: {"type":"message_start"}\n\n'
         )
         raise main.httpx.ReadError("connection reset")
+
+
+class FakeStreamingHTTPErrorResponse:
+    status_code = 429
+    headers = {
+        "content-type": "application/json",
+        "retry-after": "11",
+        "request-id": "upstream-request-123",
+        "set-cookie": "must-not-be-forwarded",
+    }
+    content = b'{"error":{"message":"Sensitive provider error details"}}'
+
+    async def aread(self):
+        return self.content
+
+    async def aclose(self):
+        return None
 
 
 class FakeAnthropicStreamingClient:
@@ -158,11 +194,83 @@ class FakeAnthropicStreamingClient:
     async def __aexit__(self, *_args):
         return None
 
+    async def aclose(self):
+        return None
+
     def build_request(self, method, url, headers, json):
         return {"method": method, "url": url, "headers": headers, "payload": json}
 
     async def send(self, _request, stream=False):
         return FakeAnthropicStreamingResponse()
+
+
+class FakeAnthropicTextStreamingResponse:
+    status_code = 200
+    headers = {"content-type": "text/event-stream"}
+
+    async def aclose(self):
+        return None
+
+    async def aiter_bytes(self):
+        yield (
+            b'event: message_start\n'
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":80}}}\n\n'
+        )
+        yield (
+            b'event: content_block_start\n'
+            b'data: {"type":"content_block_start","index":0,'
+            b'"content_block":{"type":"text","text":""}}\n\n'
+        )
+        yield (
+            b'event: content_block_delta\n'
+            b'data: {"type":"content_block_delta","index":0,'
+            b'"delta":{"type":"text_delta","text":"Answer."}}\n\n'
+        )
+        yield (
+            b'event: content_block_stop\n'
+            b'data: {"type":"content_block_stop","index":0}\n\n'
+        )
+        yield (
+            b'event: message_delta\n'
+            b'data: {"type":"message_delta","usage":{"output_tokens":9}}\n\n'
+        )
+        yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+
+class FakeAnthropicTextStreamingClient(FakeAnthropicStreamingClient):
+    async def send(self, _request, stream=False):
+        return FakeAnthropicTextStreamingResponse()
+
+
+class FakeOpenAIStreamingResponse:
+    status_code = 200
+    headers = {"content-type": "text/event-stream"}
+
+    async def aclose(self):
+        return None
+
+    async def aiter_bytes(self):
+        yield (
+            b'data: {"id":"stream-test","object":"chat.completion.chunk",'
+            b'"created":1,"model":"gemini-test","choices":[{"index":0,'
+            b'"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+        )
+        yield (
+            b'data: {"id":"stream-test","object":"chat.completion.chunk",'
+            b'"created":1,"model":"gemini-test","choices":[{"index":0,'
+            b'"delta":{"content":"Answer."},"finish_reason":null}]}\n\n'
+        )
+        yield (
+            b'data: {"id":"stream-test","object":"chat.completion.chunk",'
+            b'"created":1,"model":"gemini-test","choices":[],'
+            b'"usage":{"prompt_tokens":30,"completion_tokens":4}}\n\n'
+        )
+        yield b"data: [DONE]\n\n"
+
+
+class FakeOpenAIStreamingClient(FakeAnthropicStreamingClient):
+    async def send(self, _request, stream=False):
+        return FakeOpenAIStreamingResponse()
 
 
 class FakeAnthropicStreamingErrorClient(FakeAnthropicStreamingClient):
@@ -180,6 +288,36 @@ class FakeAnthropicStreamingInterruptedClient(FakeAnthropicStreamingClient):
         return FakeAnthropicStreamingInterruptedResponse()
 
 
+class FakeStreamingHTTPErrorClient(FakeAnthropicStreamingClient):
+    async def send(self, _request, stream=False):
+        return FakeStreamingHTTPErrorResponse()
+
+
+class RequestTelemetryTests(unittest.TestCase):
+    def test_request_id_and_body_free_request_log(self):
+        client = TestClient(main.app)
+        private_prompt = "private-meeting-prompt-marker"
+
+        with self.assertLogs(main.logger, level="INFO") as captured:
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "messages": [
+                        {"role": "user", "content": private_prompt}
+                    ]
+                },
+            )
+
+        self.assertEqual(response.status_code, 401, response.text)
+        request_id = response.headers.get("x-request-id", "")
+        self.assertRegex(request_id, r"^[0-9a-f]{32}$")
+        log_output = "\n".join(captured.output)
+        self.assertIn(request_id, log_output)
+        self.assertIn("status_code=401", log_output)
+        self.assertIn("duration_ms=", log_output)
+        self.assertNotIn(private_prompt, log_output)
+
+
 class GatewayIntegrationTests(unittest.TestCase):
     def setUp(self):
         FakeAsyncClient.captured_request = None
@@ -191,6 +329,9 @@ class GatewayIntegrationTests(unittest.TestCase):
         self.record_usage_patch = patch.object(main, "record_usage")
         self.record_usage_mock = self.record_usage_patch.start()
         self.addCleanup(self.record_usage_patch.stop)
+        self.optimizer_bypass_patch = patch.object(main, "record_optimizer_bypass")
+        self.optimizer_bypass_mock = self.optimizer_bypass_patch.start()
+        self.addCleanup(self.optimizer_bypass_patch.stop)
         self.wallet_reserve_patch = patch.object(
             main, "reserve_wallet_charge", return_value="test-reservation"
         )
@@ -368,14 +509,239 @@ class GatewayIntegrationTests(unittest.TestCase):
             "analyzed": False,
         },
     )
-    def test_does_not_forward_if_required_prompt_analysis_fails(self, _analysis):
-        response = self.client.post(
-            "/v1/messages",
-            json={"messages": [{"role": "user", "content": "Please answer."}]},
+    def test_messages_request_falls_back_when_prompt_analysis_fails(self, _analysis):
+        with (
+            patch.object(
+                main,
+                "discover_provider_models",
+                return_value={"claude-test"},
+            ),
+            patch.object(
+                main,
+                "route_anthropic_model",
+                return_value={
+                    "provider": "anthropic",
+                    "model": "claude-test",
+                    "tier": "low",
+                },
+            ),
+            patch.object(main.httpx, "AsyncClient", FakeAnthropicAsyncClient),
+        ):
+            response = self.client.post(
+                "/v1/messages",
+                headers={
+                    "x-provider": "anthropic",
+                    "x-provider-api-key": "test-provider-key",
+                },
+                json={"messages": [{"role": "user", "content": "Please answer."}]},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["x-gateway-optimizer-status"], "bypassed")
+        self.assertIn(
+            main.OPTIMIZER_BYPASS_NOTICE,
+            response.json()["content"][0]["text"],
         )
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("request was not forwarded", response.json()["detail"])
-        self.assertIsNone(FakeAsyncClient.captured_request)
+        self.assertEqual(
+            FakeAnthropicAsyncClient.captured_request["payload"]["messages"][0][
+                "content"
+            ],
+            "Please answer.",
+        )
+        self.optimizer_bypass_mock.assert_called_once()
+
+    def test_optimizer_budget_configuration_failure_uses_fallback(self):
+        with (
+            patch.object(
+                main,
+                "reserve_optimizer_budget",
+                side_effect=main.OptimizerBudgetConfigurationError("invalid"),
+            ),
+            patch.object(
+                main, "discover_provider_models", return_value={"gemini-test"}
+            ),
+            patch.object(
+                main,
+                "route_provider_model",
+                return_value={"model": "gemini-test", "tier": "low"},
+            ),
+            patch.object(main.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(main, "analyze_prompt") as analyze,
+        ):
+            response = self.client.post(
+                "/v1/chat/completions",
+                headers={
+                    "x-provider": "gemini",
+                    "x-provider-api-key": "test-provider-key",
+                },
+                json={
+                    "messages": [{"role": "user", "content": "Please answer."}]
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["x-gateway-optimizer-status"], "bypassed")
+        self.assertEqual(
+            self.optimizer_bypass_mock.call_args.args[1][
+                "optimizer_failure_type"
+            ],
+            "OptimizerBudgetConfigurationError",
+        )
+        analyze.assert_not_called()
+
+    def test_optimizer_bypass_does_not_change_structured_or_tool_outputs(self):
+        openai_json = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": '{"ok":true}'},
+                }
+            ]
+        }
+        main._add_openai_optimizer_notice(openai_json)
+        self.assertEqual(
+            openai_json["choices"][0]["message"]["content"],
+            '{"ok":true}',
+        )
+        self.assertFalse(
+            main._openai_notice_allowed(
+                {"response_format": {"type": "json_object"}}
+            )
+        )
+
+        openai_tool = {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{"id": "call-1"}],
+                    },
+                }
+            ]
+        }
+        main._add_openai_optimizer_notice(openai_tool)
+        self.assertIsNone(openai_tool["choices"][0]["message"]["content"])
+
+        anthropic_json = {
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": '{"ok":true}'}],
+        }
+        main._add_anthropic_optimizer_notice(anthropic_json)
+        self.assertEqual(anthropic_json["content"][0]["text"], '{"ok":true}')
+        self.assertFalse(
+            main._anthropic_notice_allowed(
+                {"output_config": {"format": {"type": "json"}}}
+            )
+        )
+        self.assertFalse(
+            main._anthropic_notice_allowed({"tools": [{"name": "search"}]})
+        )
+        anthropic_tool = {
+            "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "tool-1", "name": "search"}],
+        }
+        main._add_anthropic_optimizer_notice(anthropic_tool)
+        self.assertEqual(
+            anthropic_tool["content"][0]["type"],
+            "tool_use",
+        )
+
+    def test_openai_compatible_stream_shows_bypass_notice_for_plain_text(self):
+        fallback = {
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Please answer.",
+            "analyzed": False,
+            "optimizer_failure_type": "HTTPError",
+            "optimizer_failure_stage": "prompt analysis",
+            "optimizer_failure_status": 503,
+        }
+        with (
+            patch.object(main, "analyze_prompt", return_value=fallback),
+            patch.object(
+                main, "discover_provider_models", return_value={"gemini-test"}
+            ),
+            patch.object(
+                main,
+                "route_provider_model",
+                return_value={"model": "gemini-test", "tier": "low"},
+            ),
+            patch.object(main.httpx, "AsyncClient", FakeOpenAIStreamingClient),
+        ):
+            response = self.client.post(
+                "/v1/chat/completions",
+                headers={
+                    "x-provider": "gemini",
+                    "x-provider-api-key": "test-provider-key",
+                },
+                json={
+                    "messages": [{"role": "user", "content": "Please answer."}],
+                    "stream": True,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["x-gateway-optimizer-status"], "bypassed")
+        self.assertIn(main.OPTIMIZER_BYPASS_NOTICE, response.text)
+        self.assertIn("Answer.", response.text)
+
+    def test_anthropic_stream_adds_bypass_notice_as_separate_text_block(self):
+        fallback = {
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Please answer.",
+            "analyzed": False,
+            "optimizer_failure_type": "HTTPError",
+            "optimizer_failure_stage": "complexity classification",
+            "optimizer_failure_status": 400,
+        }
+        with (
+            patch.object(main, "analyze_prompt", return_value=fallback),
+            patch.object(
+                main, "discover_provider_models", return_value={"claude-test"}
+            ),
+            patch.object(
+                main,
+                "route_anthropic_model",
+                return_value={
+                    "provider": "anthropic",
+                    "model": "claude-test",
+                    "tier": "low",
+                },
+            ),
+            patch.object(main.httpx, "AsyncClient", FakeAnthropicTextStreamingClient),
+        ):
+            response = self.client.post(
+                "/v1/messages",
+                headers={
+                    "x-provider": "anthropic",
+                    "x-provider-api-key": "test-provider-key",
+                },
+                json={
+                    "messages": [{"role": "user", "content": "Please answer."}],
+                    "stream": True,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["x-gateway-optimizer-status"], "bypassed")
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        warning_event = next(
+            event
+            for event in events
+            if event.get("type") == "content_block_delta"
+            and main.OPTIMIZER_BYPASS_NOTICE in event.get("delta", {}).get("text", "")
+        )
+        self.assertEqual(warning_event["index"], 1)
+        self.assertIn("Answer.", response.text)
 
     def test_rejects_request_without_messages(self):
         response = self.client.post("/v1/messages", json={"messages": []})
@@ -522,6 +888,54 @@ class GatewayIntegrationTests(unittest.TestCase):
                 discover.assert_called_once_with(
                     provider, f"customer-{provider}-key"
                 )
+
+    def test_openai_compatible_stream_preserves_upstream_error_status_and_retry_headers(self):
+        analysis = {
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Give a short answer.",
+            "analyzed": True,
+            "input_tokens": 1,
+            "output_tokens": 1,
+        }
+        with (
+            patch.object(main, "analyze_prompt", return_value=analysis),
+            patch.object(
+                main,
+                "discover_provider_models",
+                return_value=[{"id": "gpt-4o-mini", "name": "gpt-4o-mini"}],
+            ),
+            patch.object(
+                main.httpx, "AsyncClient", FakeStreamingHTTPErrorClient
+            ),
+        ):
+            response = self.client.post(
+                "/v1/chat/completions",
+                headers={
+                    "x-provider": "openai",
+                    "x-provider-api-key": "customer-openai-key",
+                },
+                json={
+                    "stream": True,
+                    "messages": [
+                        {"role": "user", "content": "Give a short answer."}
+                    ],
+                },
+            )
+
+        self.assertEqual(response.status_code, 429, response.text)
+        self.assertEqual(response.headers["retry-after"], "11")
+        self.assertEqual(response.headers["request-id"], "upstream-request-123")
+        self.assertNotIn("set-cookie", response.headers)
+        self.assertIn("Sensitive provider error details", response.text)
+        self.assertEqual(
+            self.record_usage_mock.call_args.args[1:3], ("failed", 429)
+        )
+        self.assertEqual(
+            self.record_usage_mock.call_args.kwargs["wallet_reservation_id"],
+            "test-reservation",
+        )
 
     def test_openai_compatible_endpoint_rejects_anthropic_provider(self):
         response = self.client.post(
@@ -885,12 +1299,77 @@ class GatewayIntegrationTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("403 Blocked", response.text)
+        log_message = "\n".join(captured_logs.output)
         self.assertIn(
-            "Upstream anthropic streaming error event "
-            "(type=permission_error, message=403 Blocked)",
-            "\n".join(captured_logs.output),
+            "Upstream anthropic streaming error event (type=permission_error)",
+            log_message,
         )
+        self.assertNotIn("403 Blocked", log_message)
         self.assertEqual(self.record_usage_mock.call_args.args[1:3], ("failed", 502))
+
+    def test_anthropic_stream_preserves_upstream_error_status_and_retry_headers(self):
+        analysis = {
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Explain why tests are useful.",
+            "analyzed": True,
+            "input_tokens": 4,
+            "output_tokens": 2,
+        }
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "ANTHROPIC_MODEL_LOW": "claude-haiku",
+                    "ANTHROPIC_MODEL_MEDIUM": "claude-sonnet",
+                    "ANTHROPIC_MODEL_HIGH": "claude-opus",
+                },
+                clear=True,
+            ),
+            patch.object(main, "analyze_prompt", return_value=analysis),
+            patch.object(
+                main,
+                "discover_provider_models",
+                return_value=[
+                    {"id": "claude-haiku", "name": "Claude Haiku"},
+                    {"id": "claude-sonnet", "name": "Claude Sonnet"},
+                    {"id": "claude-opus", "name": "Claude Opus"},
+                ],
+            ),
+            patch.object(
+                main.httpx, "AsyncClient", FakeStreamingHTTPErrorClient
+            ),
+        ):
+            with self.assertLogs(main.logger, level="WARNING") as captured_logs:
+                response = self.client.post(
+                    "/v1/messages",
+                    headers={
+                        "x-provider": "anthropic",
+                        "x-provider-api-key": "customer-anthropic-key",
+                    },
+                    json={
+                        "stream": True,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Explain why tests are useful.",
+                            }
+                        ],
+                    },
+                )
+
+        self.assertEqual(response.status_code, 429, response.text)
+        self.assertEqual(response.headers["retry-after"], "11")
+        self.assertEqual(response.headers["request-id"], "upstream-request-123")
+        self.assertNotIn("set-cookie", response.headers)
+        self.assertIn("Sensitive provider error details", response.text)
+        self.assertNotIn(
+            "Sensitive provider error details", "\n".join(captured_logs.output)
+        )
+        self.assertEqual(
+            self.record_usage_mock.call_args.args[1:3], ("failed", 429)
+        )
 
     @patch.dict(
         "os.environ",
@@ -1299,12 +1778,23 @@ class AnalyticsEndpointTests(unittest.TestCase):
             session.close()
             engine.dispose()
 
-    def test_chat_request_is_rejected_when_monthly_optimizer_budget_is_exhausted(
-        self,
-    ):
+    def test_chat_request_falls_back_when_monthly_optimizer_budget_is_exhausted(self):
         FakeAsyncClient.captured_request = None
-        with patch.object(main, "reserve_optimizer_budget", return_value=None), patch.object(
-            main, "account_has_spendable_balance", return_value=True
+        with (
+            patch.object(main, "reserve_optimizer_budget", return_value=None),
+            patch.object(main, "account_has_spendable_balance", return_value=True),
+            patch.object(
+                main, "discover_provider_models", return_value={"gemini-test"}
+            ),
+            patch.object(
+                main,
+                "route_provider_model",
+                return_value={"model": "gemini-test", "tier": "low"},
+            ),
+            patch.object(main.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(main, "reserve_wallet_charge", return_value="test-reservation"),
+            patch.object(main, "record_usage"),
+            patch.object(main, "analyze_prompt") as analyze,
         ):
             response = self.client.post(
                 "/v1/chat/completions",
@@ -1319,19 +1809,222 @@ class AnalyticsEndpointTests(unittest.TestCase):
                 },
             )
 
-        self.assertEqual(response.status_code, 429, response.text)
-        self.assertIn("monthly Groq optimizer budget", response.json()["detail"])
-        self.assertIn("retry-after", response.headers)
-        self.assertIsNone(FakeAsyncClient.captured_request)
-        session = self.session_factory()
-        event = (
-            session.query(GatewayUsageEvent)
-            .filter(GatewayUsageEvent.api_key_id == self.api_key_id)
-            .order_by(GatewayUsageEvent.id.desc())
-            .first()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.headers["x-gateway-optimizer-status"],
+            "bypassed",
         )
-        self.assertEqual((event.outcome, event.status_code), ("failed", 429))
-        session.close()
+        self.assertIn(
+            main.OPTIMIZER_BYPASS_NOTICE,
+            response.json()["choices"][0]["message"]["content"],
+        )
+        user_message = next(
+            message
+            for message in FakeAsyncClient.captured_request["payload"]["messages"]
+            if message["role"] == "user"
+        )
+        self.assertEqual(user_message["content"], "Summarize this text.")
+        with self.session_factory() as session:
+            bypass = session.query(GatewayOptimizerBypassEvent).one()
+            self.assertEqual(bypass.failure_type, "OptimizerMonthlyBudgetExceeded")
+            self.assertEqual(bypass.status_code, 429)
+        analyze.assert_not_called()
+
+    def test_google_genai_generate_content_uses_the_gemini_gateway(self):
+        FakeAsyncClient.captured_request = None
+        analysis = {
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Sort this list.",
+            "analyzed": True,
+            "input_tokens": 4,
+            "output_tokens": 2,
+        }
+        with (
+            patch.object(main, "analyze_prompt", return_value=analysis),
+            patch.object(
+                main, "discover_provider_models", return_value={"gemini-test"}
+            ) as discover_models,
+            patch.object(
+                main,
+                "route_provider_model",
+                return_value={"model": "gemini-test", "tier": "low"},
+            ),
+            patch.object(main.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(
+                main, "account_has_spendable_balance", return_value=True
+            ),
+            patch.object(
+                main, "reserve_wallet_charge", return_value="test-reservation"
+            ),
+            patch.object(
+                main,
+                "reserve_optimizer_budget",
+                return_value=(
+                    datetime(2026, 1, 1),
+                    100,
+                    Decimal("1"),
+                    Decimal("2"),
+                ),
+            ),
+            patch.object(main, "settle_optimizer_budget"),
+            patch.object(main, "record_usage"),
+            patch.object(main, "record_optimizer_bypass"),
+        ):
+            response = self.client.post(
+                "/v1/projects/client-project/locations/us-central1/"
+                "publishers/google/models/gemini-2.5-flash:generateContent",
+                headers={
+                    "x-api-key": "test-relay-key",
+                    "x-goog-api-key": "test-provider-key",
+                },
+                json={
+                    "systemInstruction": {
+                        "parts": [{"text": "Be concise."}]
+                    },
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [{"text": "Sort "}, {"text": "this list."}],
+                        }
+                    ],
+                    "generationConfig": {
+                        "temperature": 0.1,
+                        "topP": 0.9,
+                        "maxOutputTokens": 100,
+                        "stopSequences": ["END"],
+                        "candidateCount": 1,
+                    },
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json()["candidates"][0]["content"]["parts"][0]["text"],
+            "Sorted.",
+        )
+        self.assertEqual(
+            response.json()["usageMetadata"],
+            {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 20,
+                "totalTokenCount": 120,
+            },
+        )
+        discover_models.assert_called_once_with("gemini", "test-provider-key")
+        sent = FakeAsyncClient.captured_request
+        self.assertEqual(sent["payload"]["model"], "gemini-test")
+        self.assertEqual(sent["payload"]["temperature"], 0.1)
+        self.assertEqual(sent["payload"]["top_p"], 0.9)
+        self.assertEqual(sent["payload"]["max_tokens"], 100)
+        self.assertEqual(sent["payload"]["stop"], ["END"])
+        self.assertIn("Be concise.", sent["payload"]["messages"][0]["content"])
+        self.assertEqual(
+            sent["payload"]["messages"][-1]["content"], "Sort this list."
+        )
+
+    def test_google_genai_rejects_unsupported_parts_with_google_error_shape(self):
+        FakeAsyncClient.captured_request = None
+        response = self.client.post(
+            "/v1beta/models/gemini-test:generateContent",
+            headers={
+                "x-api-key": "test-relay-key",
+                "x-provider-api-key": "test-provider-key",
+            },
+            json={
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "image/png",
+                                    "data": "not-forwarded",
+                                }
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["status"], "INVALID_ARGUMENT")
+        self.assertIn("text parts only", response.json()["error"]["message"])
+        self.assertIsNone(FakeAsyncClient.captured_request)
+
+        config_response = self.client.post(
+            "/v1beta/models/gemini-test:generateContent",
+            headers={
+                "x-api-key": "test-relay-key",
+                "x-provider-api-key": "test-provider-key",
+            },
+            json={
+                "contents": [{"role": "user", "parts": [{"text": "Hi"}]}],
+                "generationConfig": {"topK": 20},
+            },
+        )
+        self.assertEqual(config_response.status_code, 400, config_response.text)
+        self.assertIn("topK", config_response.json()["error"]["message"])
+        self.assertIsNone(FakeAsyncClient.captured_request)
+
+    def test_google_genai_stream_translates_openai_sse_frames(self):
+        async def upstream_events():
+            yield (
+                b'data: {"model":"gemini-test","choices":[{"index":0,'
+                b'"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
+            )
+            yield (
+                b'data: {"choices":[{"index":0,"delta":{},'
+                b'"finish_reason":"stop"}],"usage":{"prompt_tokens":3,'
+                b'"completion_tokens":2,"total_tokens":5}}\n\n'
+            )
+            yield b"data: [DONE]\n\n"
+
+        async def fake_chat_endpoint(request, auth):
+            self.assertEqual(request.headers["x-provider"], "gemini")
+            self.assertEqual(
+                request.headers["x-provider-api-key"], "test-provider-key"
+            )
+            self.assertTrue((await request.json())["stream"])
+            return main.StreamingResponse(
+                upstream_events(),
+                media_type="text/event-stream",
+                headers={"X-Gateway-Billing-Status": "charged"},
+            )
+
+        with patch.object(
+            main, "openai_compatible_chat_endpoint", side_effect=fake_chat_endpoint
+        ):
+            response = self.client.post(
+                "/v1beta/models/gemini-test:streamGenerateContent",
+                headers={
+                    "x-api-key": "test-relay-key",
+                    "x-provider-api-key": "test-provider-key",
+                },
+                json={"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]},
+            )
+
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            events[0]["candidates"][0]["content"]["parts"][0]["text"], "Hello"
+        )
+        self.assertEqual(events[1]["candidates"][0]["finishReason"], "STOP")
+        self.assertEqual(
+            events[1]["usageMetadata"],
+            {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 2,
+                "totalTokenCount": 5,
+            },
+        )
+        self.assertEqual(response.headers["x-gateway-billing-status"], "charged")
 
     def test_optimizer_budget_fails_closed_without_prices_or_monthly_cap(self):
         with patch.dict(main.os.environ, {}, clear=False):
@@ -2087,6 +2780,15 @@ class AnalyticsEndpointTests(unittest.TestCase):
             "x-provider-api-key",
             response.headers["access-control-allow-headers"],
         )
+        actual_response = self.client.get(
+            "/",
+            headers={"Origin": "http://localhost:3000"},
+        )
+        exposed_headers = actual_response.headers[
+            "access-control-expose-headers"
+        ].lower()
+        self.assertIn("x-gateway-optimizer-status", exposed_headers)
+        self.assertIn("x-gateway-notice", exposed_headers)
 
 
 class AccountBillingEndpointTests(unittest.TestCase):
@@ -2395,14 +3097,15 @@ class AccountBillingEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         create_transaction.assert_not_called()
 
-    def test_paddle_checkout_error_logs_provider_reason_without_returning_it(self):
+    def test_paddle_checkout_error_logs_safe_code_and_request_id_only(self):
+        private_detail = "customer-specific provider error detail"
         paddle_response = requests.Response()
         paddle_response.status_code = 400
         paddle_response._content = json.dumps(
             {
                 "error": {
                     "code": "price_not_found",
-                    "detail": "The price is not available in this environment.",
+                    "detail": private_detail,
                 }
             }
         ).encode()
@@ -2426,7 +3129,10 @@ class AccountBillingEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 502)
         self.assertNotIn("price_not_found", response.text)
-        self.assertIn("price_not_found", "\n".join(captured.output))
+        log_output = "\n".join(captured.output)
+        self.assertIn("provider_error_code=price_not_found", log_output)
+        self.assertIn(response.headers["x-request-id"], log_output)
+        self.assertNotIn(private_detail, log_output)
 
     def test_verified_completion_credits_once_and_records_wallet_ledger(self):
         self._pending_top_up()

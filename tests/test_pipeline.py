@@ -189,6 +189,8 @@ class PromptRefinementTests(unittest.TestCase):
         self.assertEqual(result["intent"], "answer")
         self.assertEqual(result["refined_prompt"], "A normal prompt.")
         self.assertFalse(result["analyzed"])
+        self.assertEqual(result["optimizer_failure_type"], "IndexError")
+        self.assertEqual(result["optimizer_failure_stage"], "prompt analysis")
 
     @patch("pipeline.requests.post")
     @patch("pipeline.os.getenv", side_effect=test_getenv)
@@ -213,7 +215,7 @@ class PromptRefinementTests(unittest.TestCase):
         )
         classification_error = Mock(status_code=400)
         classification_error.json.return_value = {
-            "error": {"message": "Failed to validate JSON."}
+            "error": {"message": "Sensitive prompt fragment: do-not-log-me"}
         }
         classification_error.raise_for_status.side_effect = pipeline.requests.HTTPError(
             "Bad request", response=classification_error
@@ -224,11 +226,14 @@ class PromptRefinementTests(unittest.TestCase):
             result = pipeline.analyze_prompt("A normal prompt.")
 
         self.assertFalse(result["analyzed"])
+        self.assertEqual(result["optimizer_failure_stage"], "complexity classification")
+        self.assertEqual(result["optimizer_failure_status"], 400)
         log_message = "\n".join(captured_logs.output)
         self.assertIn("stage=complexity classification", log_message)
         self.assertIn("model=openai/gpt-oss-20b", log_message)
         self.assertIn("response_format=json_schema", log_message)
         self.assertNotIn("A normal prompt.", log_message)
+        self.assertNotIn("do-not-log-me", log_message)
 
     @patch("pipeline.requests.post")
     @patch("pipeline.os.getenv", side_effect=test_getenv)

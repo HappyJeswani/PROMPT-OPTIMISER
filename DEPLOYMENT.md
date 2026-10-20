@@ -4,6 +4,20 @@ This project is prepared for a Render FastAPI service, Neon PostgreSQL
 database, and Vercel Next.js frontend. Deployments and free-tier availability
 are subject to each provider's terms, quotas, and account eligibility.
 
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the current request/data flow and
+known readiness limits. The gateway's usage and billing tables store
+accounting metadata rather than request or model-response bodies, but prompts
+are processed by Groq and sent to the selected model provider. Pattern-based
+masking is not comprehensive, provider retention is governed by each provider's
+terms/settings, and dashboard feedback text is stored. Do not describe the
+service as storing no data or promise confidential-data handling without a
+separate retention and provider review.
+
+Responses include a generated `X-Request-ID`; application request logs record
+the ID, method, status, and duration without logging request paths or content.
+Billing-provider errors are logged with a validated error code rather than
+free-text provider details.
+
 ## Before deploying
 
 - Create a GitHub repository and push this project. Do not add `.env`,
@@ -22,7 +36,10 @@ are subject to each provider's terms, quotas, and account eligibility.
    `GROQ_API_KEY` to the server-side Groq key. Keep `APP_ENV=production`.
    Configure `GROQ_OPTIMIZER_MONTHLY_BUDGET_USD` and the optimizer model's
    current input/output prices using the variable names in `.env.example`.
-   Prompt optimization fails closed until all three values are set.
+   Without valid optimizer budget settings, Relay continues with the original
+   prompt and heuristic complexity routing; the owner dashboard records the
+   bypass. Keep these values configured to enable optimization and its budget
+   guard.
    Render's free web service sleeps after inactivity and its local filesystem
    is temporary; the app requires the configured PostgreSQL database and fails
    startup rather than silently using temporary SQLite in production.
@@ -216,14 +233,21 @@ analysis, it replaces the reservation with Groq-reported input/output token
 usage; when usage is unavailable, it conservatively retains the full
 reservation as spent. Reservations and spend are stored in the configured
 database. If the remaining monthly budget is insufficient, the request is
-rejected with HTTP 429 and is not forwarded to the customer-selected provider.
+forwarded with the original prompt and heuristic complexity routing. No Groq
+optimizer call is made when the cap prevents a reservation. Bypasses are
+recorded without prompt text and surfaced in the owner dashboard and response
+headers. A database failure while reserving or settling the budget is still an
+explicit error and is not treated as an optimizer outage.
 
 Set all three optimizer budget variables for `GROQ_OPTIMIZER_MODEL`; the
 budget value is in USD and prices are USD per million input/output tokens.
 The `openai/gpt-oss-20b` and `openai/gpt-oss-120b` models use Groq strict
 JSON-schema output for optimizer responses. Other configured models use JSON
 object mode and are validated by the gateway; if analysis cannot be validated,
-the gateway rejects the request with HTTP 503 rather than forwarding it.
+the request continues with the original prompt and heuristic complexity
+routing. Eligible plain-text replies include a notice; tool and structured
+outputs remain unchanged. Clients can inspect `X-Gateway-Optimizer-Status` and
+`X-Gateway-Notice`.
 The `.env.example` price values (`$0.075` input and `$0.30` output per million
 tokens) were transcribed from the Groq console screenshot shared on
 2026-10-09 for `openai/gpt-oss-20b`. Confirm those rates in the account before
@@ -335,7 +359,7 @@ intact; when a continuation has no ordinary user text, the gateway analyzes the
 most recent preceding text from the conversation. Text inside tool results is
 also checked by the secret masker.
 
-Gemini, OpenAI, DeepSeek, and Groq customer-key generation routing are not
+Gemini, OpenAI, DeepSeek, and Groq customer-key generation routing is
 available on `POST /v1/chat/completions`, which accepts the OpenAI Chat
 Completions protocol and uses the customer's `x-provider-api-key`. The supported
 providers are `gemini`, `openai`, `deepseek`, and `groq`. Model selection is
@@ -374,6 +398,64 @@ and streaming behavior depend on each provider's OpenAI-compatible API support
 and should be validated with that provider before relying on them. Claude Code
 uses `/v1/messages`; cross-provider translation of its full Anthropic protocol
 to Gemini/OpenAI/DeepSeek is not implemented.
+
+## Google Gen AI native API and SDK
+
+The gateway also accepts the native Google request protocol:
+
+- Gemini Developer API: `POST /v1beta/models/{model}:generateContent` and
+  `POST /v1beta/models/{model}:streamGenerateContent` (the stable `/v1` paths
+  are also available).
+- Vertex-style SDK paths:
+  `POST /v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent`
+  and the matching `:streamGenerateContent` path. The `/v1beta1` Vertex-style
+  paths are also available.
+
+Authenticate with the Relay key in `x-api-key` (or a Bearer token). Supply the
+customer's Gemini API key in `x-provider-api-key` or `x-goog-api-key`. If both
+provider-key headers are present, they must match. The model in the URL is
+accepted for SDK compatibility; Relay still selects a key-accessible model
+using its prompt-complexity router.
+
+This adapter currently supports text parts, `systemInstruction`, and
+`generationConfig` fields `temperature`, `topP`, `maxOutputTokens`,
+`stopSequences`, and `candidateCount: 1`. It translates Google response and
+streaming shapes to the native Google response format. `topK`, tools/function
+calls, images or other multimodal parts, safety settings, and structured
+response schemas are rejected rather than silently ignored.
+
+Google's Python `google-genai` documentation currently limits custom base URLs
+to `enterprise=True`. That SDK mode requires Google Cloud project/location
+configuration and Application Default Credentials; the Gemini API key is still
+passed separately to Relay as `x-provider-api-key`:
+
+```python
+import os
+from google import genai
+from google.genai import types
+
+client = genai.Client(
+    enterprise=True,
+    project=os.environ["GOOGLE_CLOUD_PROJECT"],
+    location=os.environ["GOOGLE_CLOUD_LOCATION"],
+    http_options=types.HttpOptions(
+        base_url="https://<gateway-host>",
+        headers={
+            "x-api-key": os.environ["RELAY_API_KEY"],
+            "x-provider-api-key": os.environ["GEMINI_API_KEY"],
+        },
+    ),
+)
+response = client.models.generate_content(
+    model="gemini-2.5-flash",
+    contents="Explain what an AI gateway does in two sentences.",
+)
+print(response.text)
+```
+
+For a Gemini Developer API account without Google Cloud ADC, use the native
+HTTP endpoint or the existing OpenAI-compatible route; the Python SDK's
+API-key-only setup does not document custom gateway base URLs.
 
 The low/medium/high assignment uses provider naming conventions or explicit
 operator overrides, not a centrally verified price/quality ranking. It does
