@@ -2047,27 +2047,30 @@ async def receive_paddle_webhook(request: Request):
         )
     totals = details.get("totals")
     item_totals = item.get("totals")
-    if not isinstance(totals, dict) or not isinstance(item_totals, dict):
+    totals_to_validate = [
+        candidate
+        for candidate in (totals, item_totals)
+        if isinstance(candidate, dict)
+    ]
+    if not totals_to_validate:
         raise HTTPException(
             status_code=400,
             detail="Paddle transaction totals are missing.",
         )
     try:
-        pre_tax_subtotal = int(item_totals.get("subtotal"))
-        item_discount = int(item_totals.get("discount"))
-        transaction_subtotal = int(totals.get("subtotal"))
-        transaction_discount = int(totals.get("discount"))
+        validated_totals = [
+            (int(candidate.get("subtotal")), int(candidate.get("discount")))
+            for candidate in totals_to_validate
+        ]
     except (TypeError, ValueError):
         raise HTTPException(
             status_code=400,
             detail="Paddle transaction totals are invalid.",
         )
     expected_subtotal = custom_amount * 100
-    if (
-        pre_tax_subtotal != expected_subtotal
-        or transaction_subtotal != expected_subtotal
-        or item_discount != 0
-        or transaction_discount != 0
+    if any(
+        subtotal != expected_subtotal or discount != 0
+        for subtotal, discount in validated_totals
     ):
         raise HTTPException(
             status_code=400,

@@ -3182,6 +3182,43 @@ class AccountBillingEndpointTests(unittest.TestCase):
             self.assertEqual(transaction.amount_nanos, 5 * main.NANOS_PER_USD)
             self.assertEqual(top_up.status, "completed")
 
+    def test_verified_completion_accepts_either_available_totals_container(self):
+        for missing_totals in ("line_item", "transaction"):
+            transaction_id = f"txn_test_missing_{missing_totals}_totals"
+            self._pending_top_up(transaction_id=transaction_id)
+            event = self._completion_event(transaction_id=transaction_id)
+            if missing_totals == "line_item":
+                event["data"]["items"][0].pop("totals")
+            else:
+                event["data"]["details"].pop("totals")
+
+            with self.subTest(missing_totals=missing_totals):
+                response = self._post_completed_webhook(event)
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["credited"])
+
+        transaction_id = "txn_test_missing_all_totals"
+        self._pending_top_up(transaction_id=transaction_id)
+        event = self._completion_event(transaction_id=transaction_id)
+        event["data"]["items"][0].pop("totals")
+        event["data"]["details"].pop("totals")
+        response = self._post_completed_webhook(event)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["detail"], "Paddle transaction totals are missing."
+        )
+        with self.session_factory() as session:
+            wallet = session.query(GatewayAccountWallet).one()
+            self.assertEqual(wallet.balance_nanos, 10 * main.NANOS_PER_USD)
+            self.assertEqual(
+                session.query(GatewayPaddleTopUp)
+                .filter(GatewayPaddleTopUp.status == "pending")
+                .count(),
+                1,
+            )
+
     def test_top_up_validation_errors_identify_the_mismatch(self):
         cases = (
             (
