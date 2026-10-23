@@ -3182,6 +3182,37 @@ class AccountBillingEndpointTests(unittest.TestCase):
             self.assertEqual(transaction.amount_nanos, 5 * main.NANOS_PER_USD)
             self.assertEqual(top_up.status, "completed")
 
+    def test_top_up_validation_errors_identify_the_mismatch(self):
+        cases = (
+            (
+                "quantity",
+                "Paddle item quantity is outside the allowed top-up range.",
+            ),
+            (
+                "amount",
+                "Paddle credit amount does not match item quantity.",
+            ),
+            (
+                "price_id",
+                "Paddle item price does not match the configured credit price.",
+            ),
+        )
+        for mismatch, expected_detail in cases:
+            event = self._completion_event()
+            if mismatch == "quantity":
+                event["data"]["items"][0]["quantity"] = 4
+                event["data"]["custom_data"]["credit_amount_usd"] = "4"
+            elif mismatch == "amount":
+                event["data"]["custom_data"]["credit_amount_usd"] = "19"
+            else:
+                event["data"]["items"][0]["price_id"] = "pri_other"
+
+            with self.subTest(mismatch=mismatch):
+                response = self._post_completed_webhook(event)
+
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json()["detail"], expected_detail)
+
     def test_unknown_checkout_webhook_is_retryable_not_acknowledged(self):
         response = self._post_completed_webhook(self._completion_event())
 

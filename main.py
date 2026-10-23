@@ -2020,13 +2020,21 @@ async def receive_paddle_webhook(request: Request):
         )
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid Paddle checkout metadata.")
-    if (
-        quantity < 5
-        or quantity > 500
-        or custom_amount != quantity
-        or item_price_id != price_id
-    ):
-        raise HTTPException(status_code=400, detail="Paddle transaction does not match a valid top-up.")
+    if quantity < 5 or quantity > 500:
+        raise HTTPException(
+            status_code=400,
+            detail="Paddle item quantity is outside the allowed top-up range.",
+        )
+    if custom_amount != quantity:
+        raise HTTPException(
+            status_code=400,
+            detail="Paddle credit amount does not match item quantity.",
+        )
+    if item_price_id != price_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Paddle item price does not match the configured credit price.",
+        )
     if enterprise_key_limit not in (None, 200, 1000):
         raise HTTPException(status_code=400, detail="Invalid enterprise plan metadata.")
     if enterprise_key_limit is not None and custom_amount != {
