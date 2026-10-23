@@ -470,8 +470,11 @@ Set `OWNER_EMAILS` (comma-separated, verified Firebase emails) on the backend ho
 The owner console can issue up to 10 active pitch/demo keys at a time. Each
 expires after 30 days, is rate-limited to 20 requests per minute, and has a
 maximum $5 allowance measured at the configured Relay usage rates. Demo requests
-do not debit a Relay wallet. Callers must provide their own provider API key;
-the provider bills them directly. The allowance is not a cap on that separate
-provider bill. Prompt optimization still uses the service's shared, configured
-monthly optimizer budget. Demo keys are shown only once, can be revoked by the
-owner, and are stored as hashes.
+do not debit a Relay wallet. Demo keys support Anthropic BYOK on `/v1/messages`
+and Gemini BYOK through Google's native routes or `/v1/chat/completions` with
+`x-provider: gemini`; other provider routes remain unavailable to demo keys.
+Callers must provide their own provider API key and are billed directly by that
+provider. The allowance is not a cap on that separate provider bill. Prompt
+optimization still uses the service's shared, configured monthly optimizer
+budget. Demo keys are shown only once, can be revoked by the owner, and are
+stored as hashes.

@@ -2975,18 +2975,17 @@ async def openai_compatible_chat_endpoint(
     request: Request,
     auth: dict = Depends(verify_api_key),
 ):
-    if auth.get("is_demo"):
+    provider = request.headers.get("x-provider", "").strip().lower()
+    if auth.get("is_demo") and provider != "gemini":
         record_usage(auth["client_id"], "failed", 403)
         raise HTTPException(
             status_code=403,
             detail=(
-                "Demo keys are limited to Anthropic Messages requests. Use "
-                "/v1/messages with x-provider: anthropic and "
-                "x-provider-api-key."
+                "Demo keys may use Gemini BYOK or Anthropic Messages. On this "
+                "endpoint, use x-provider: gemini and x-provider-api-key."
             ),
         )
 
-    provider = request.headers.get("x-provider", "").strip().lower()
     provider_api_key = request.headers.get("x-provider-api-key", "").strip()
     endpoint = OPENAI_COMPATIBLE_CHAT_ENDPOINTS.get(provider)
     if endpoint is None:
@@ -3944,12 +3943,6 @@ async def _google_single_event_stream(body: dict):
 async def _google_genai_endpoint(
     model: str, request: Request, auth: dict, stream: bool
 ):
-    if auth.get("is_demo"):
-        record_usage(auth["client_id"], "failed", 403)
-        return _google_error_response(
-            403, "Demo keys are limited to Anthropic Messages requests."
-        )
-
     provider_key = request.headers.get("x-provider-api-key", "").strip()
     google_api_key = request.headers.get("x-goog-api-key", "").strip()
     if (

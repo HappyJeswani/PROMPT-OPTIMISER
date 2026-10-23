@@ -1924,6 +1924,74 @@ class AnalyticsEndpointTests(unittest.TestCase):
             sent["payload"]["messages"][-1]["content"], "Sort this list."
         )
 
+    def test_google_genai_demo_key_can_use_the_callers_gemini_key(self):
+        main.app.dependency_overrides[main.verify_api_key] = lambda: {
+            "client_id": 1,
+            "key_name": "demo",
+            "is_demo": True,
+        }
+        analysis = {
+            "intent": "answer",
+            "question": "",
+            "complexity": "low",
+            "refined_prompt": "Sort this list.",
+            "analyzed": True,
+            "input_tokens": 4,
+            "output_tokens": 2,
+        }
+        with (
+            patch.object(main, "analyze_prompt", return_value=analysis),
+            patch.object(
+                main, "discover_provider_models", return_value={"gemini-test"}
+            ) as discover_models,
+            patch.object(
+                main,
+                "route_provider_model",
+                return_value={"model": "gemini-test", "tier": "low"},
+            ),
+            patch.object(main, "account_has_spendable_balance", return_value=True),
+            patch.object(
+                main, "reserve_wallet_charge", return_value="test-reservation"
+            ),
+            patch.object(
+                main,
+                "reserve_optimizer_budget",
+                return_value=(
+                    datetime(2026, 1, 1),
+                    100,
+                    Decimal("1"),
+                    Decimal("2"),
+                ),
+            ),
+            patch.object(main, "settle_optimizer_budget"),
+            patch.object(main, "record_usage"),
+            patch.object(main, "record_optimizer_bypass"),
+            patch.object(main.httpx, "AsyncClient", FakeAsyncClient),
+        ):
+            response = self.client.post(
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                headers={
+                    "x-api-key": "demo-relay-key",
+                    "x-goog-api-key": "caller-gemini-key",
+                },
+                json={
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "Sort this list."}]}
+                    ]
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        discover_models.assert_called_once_with("gemini", "caller-gemini-key")
+        self.assertEqual(
+            FakeAsyncClient.captured_request["url"],
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        )
+        self.assertEqual(
+            response.json()["candidates"][0]["content"]["parts"][0]["text"],
+            "Sorted.",
+        )
+
     def test_google_genai_rejects_unsupported_parts_with_google_error_shape(self):
         FakeAsyncClient.captured_request = None
         response = self.client.post(

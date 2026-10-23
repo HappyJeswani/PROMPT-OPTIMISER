@@ -84,9 +84,11 @@ export default function OwnerDemoKeysPage() {
         <p className="account-muted">
           Each key expires in 30 days, allows up to $5 of waived Relay-metered usage,
           and is limited to 20 requests per minute. Callers must supply their own
-          Anthropic API key and pay Anthropic directly. Relay wallet credit is not
-          charged. Up to 10 unexpired demo keys may be active at once. Requests
-          still use the deployment&apos;s shared prompt-optimizer budget.
+          Anthropic or Gemini API key and pay that provider directly. Demo keys
+          support Anthropic Messages and Gemini; other provider routes are disabled.
+          Relay wallet credit is not charged. Up to 10 unexpired demo keys may be
+          active at once. Requests still use the deployment&apos;s shared
+          prompt-optimizer budget.
         </p>
         <form className="account-form" onSubmit={(event) => void create(event)}>
           <label>Label<input required minLength={1} maxLength={60} value={label} onChange={(event) => setLabel(event.target.value)} /></label>
@@ -127,8 +129,8 @@ export default function OwnerDemoKeysPage() {
       </section>
       <section className="account-panel">
         <div className="account-panel-heading"><h2>Caller setup</h2></div>
-        <p className="account-muted">Demo requests use <code>POST /v1/messages</code> with <code>x-api-key</code> set to the demo key, <code>x-provider: anthropic</code>, and <code>x-provider-api-key</code> set to the caller’s Anthropic key.</p>
-        <p className="account-muted">The $5 allowance is a Relay-rate usage ceiling, not an estimate or payment of the caller’s Anthropic bill. Relay usage charges are waived for demo keys. Prompt optimization still counts against the service&apos;s shared monthly optimizer budget.</p>
+        <p className="account-muted">For Anthropic, use <code>POST /v1/messages</code> with the demo key in <code>x-api-key</code>, <code>x-provider: anthropic</code>, and the caller’s key in <code>x-provider-api-key</code>. For Gemini, use Google’s native <code>generateContent</code> route or <code>POST /v1/chat/completions</code> with <code>x-provider: gemini</code>; pass the caller’s Gemini key in <code>x-provider-api-key</code> (or <code>x-goog-api-key</code> on native Google routes).</p>
+        <p className="account-muted">The $5 allowance is a Relay-rate usage ceiling, not an estimate or payment of the caller’s provider bill. Relay usage charges are waived for demo keys. Prompt optimization still counts against the service&apos;s shared monthly optimizer budget.</p>
       </section>
     </section>
   );

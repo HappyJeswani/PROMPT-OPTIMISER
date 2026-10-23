@@ -34,6 +34,7 @@ flowchart LR
 - `POST /v1/messages` accepts Anthropic Messages requests and uses the caller's Anthropic key from `x-provider-api-key`.
 - `POST /v1/chat/completions` accepts the OpenAI Chat Completions format for OpenAI, Gemini, DeepSeek, and Groq, with the selected provider key in `x-provider-api-key`.
 - Gemini also accepts Google's native `generateContent` and `streamGenerateContent` paths, including the Gemini Developer API and Vertex-style paths. These requests are translated into Relay's existing Gemini routing pipeline; the model in the URL is not a guarantee of the final routed model.
+- Demo keys support caller-owned Anthropic requests and Gemini BYOK; other provider BYOK routes remain disabled for demo keys.
 - `GET /v1/models?provider=...` discovers models available to the supplied provider key.
 
 The native Google adapter currently supports text parts, system instructions, temperature, top-P, maximum output tokens, stop sequences, and one candidate. It does not support top-K, tools/function calls, multimodal parts, safety settings, or structured-response schemas. The Python `google-genai` SDK documents custom base URLs only for `enterprise=True`; that mode requires Google Cloud project/location configuration and Application Default Credentials. Gemini Developer API users without that setup can use the native HTTP endpoint or the OpenAI-compatible route.

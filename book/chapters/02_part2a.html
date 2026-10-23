@@ -182,7 +182,7 @@
 <p><code>DELETE /account/keys/{key_id}</code> is a soft revoke: it sets <code>is_active = false</code> and returns 204. Before doing so it refuses (HTTP 409) if the key has a pending top-up or an unresolved reservation (<code>pending</code> or <code>pending_usage</code>), because revoking at that moment would make the later settlement impossible to attribute cleanly. The owner console can disable and re-enable any user's keys.</p>
 
 <h2>8.7 Demo keys</h2>
-<p>Demo keys are created by owners (Chapter 18). They look like ordinary keys but have a <code>gateway_demo_keys</code> row. In <code>verify_api_key</code> they receive a lower rate limit (the minimum of 20 per minute and any account override). They may use only <code>/v1/messages</code> with the caller's own Anthropic key. Their spend is bounded by the row's cap (default $5) and expiry (30 days), and at most ten may be active at once.</p>
+<p>Demo keys are created by owners (Chapter 18). They look like ordinary keys but have a <code>gateway_demo_keys</code> row. In <code>verify_api_key</code> they receive a lower rate limit (the minimum of 20 per minute and any account override). They may use Anthropic Messages with the caller's own Anthropic key, or Gemini routes with the caller's own Gemini key; other provider BYOK routes are blocked. Their Relay-metered spend is bounded by the row's cap (default $5) and expiry (30 days), and at most ten may be active at once.</p>
 
 <h2>8.8 Provider keys are different</h2>
 <p>Relay keys authenticate callers to Relay. Provider keys (for OpenAI, Anthropic, etc.) authenticate Relay to the provider on the customer's behalf and travel in <code>x-provider-api-key</code> on each request. The gateway never writes provider keys to the database or to logs. For model discovery it caches by a SHA-256 hash of the key, so even the in-memory cache does not hold a raw provider key as a dictionary key.</p>
@@ -198,7 +198,7 @@
 <tr><td>Format</td><td>OpenAI Chat Completions</td><td>Anthropic Messages</td></tr>
 <tr><td>Providers</td><td>openai, gemini, deepseek, groq</td><td>anthropic (customer BYOK)</td></tr>
 <tr><td>Provider key header</td><td>required: <code>x-provider-api-key</code></td><td>required for BYOK; <code>x-provider: anthropic</code></td></tr>
-<tr><td>Demo keys</td><td>rejected with 403</td><td>allowed (Anthropic BYOK only)</td></tr>
+<tr><td>Demo keys</td><td>allowed (Gemini BYOK only)</td><td>allowed (Anthropic BYOK only)</td></tr>
 <tr><td>Streaming</td><td>Server-sent events, usage requested via <code>stream_options.include_usage</code></td><td>Server-sent events from Anthropic, usage parsed from events</td></tr>
 <tr><td>Clarification reply</td><td>An assistant message, <code>finish_reason: "stop"</code></td><td>A message with <code>stop_reason: "guardrail_triggered"</code></td></tr>
 </table>
