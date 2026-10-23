@@ -3219,6 +3219,16 @@ class AccountBillingEndpointTests(unittest.TestCase):
                 1,
             )
 
+    def test_transaction_totals_take_precedence_over_line_item_totals(self):
+        self._pending_top_up()
+        event = self._completion_event()
+        event["data"]["items"][0]["totals"]["subtotal"] = "100"
+
+        response = self._post_completed_webhook(event)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["credited"])
+
     def test_top_up_validation_errors_identify_the_mismatch(self):
         cases = (
             (

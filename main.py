@@ -2047,36 +2047,38 @@ async def receive_paddle_webhook(request: Request):
         )
     totals = details.get("totals")
     item_totals = item.get("totals")
-    totals_to_validate = [
-        candidate
-        for candidate in (totals, item_totals)
-        if isinstance(candidate, dict)
-    ]
-    if not totals_to_validate:
+    if isinstance(totals, dict):
+        totals_source = "transaction"
+        totals_to_validate = totals
+    elif isinstance(item_totals, dict):
+        totals_source = "line item"
+        totals_to_validate = item_totals
+    else:
         raise HTTPException(
             status_code=400,
             detail="Paddle transaction totals are missing.",
         )
     try:
-        validated_totals = [
-            (int(candidate.get("subtotal")), int(candidate.get("discount")))
-            for candidate in totals_to_validate
-        ]
+        subtotal = int(totals_to_validate.get("subtotal"))
+        discount = int(totals_to_validate.get("discount"))
     except (TypeError, ValueError):
         raise HTTPException(
             status_code=400,
             detail="Paddle transaction totals are invalid.",
         )
     expected_subtotal = custom_amount * 100
-    if any(
-        subtotal != expected_subtotal or discount != 0
-        for subtotal, discount in validated_totals
-    ):
+    if discount != 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Paddle {totals_source} discount is not allowed for prepaid credit.",
+        )
+    if subtotal != expected_subtotal:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Paddle transaction amount does not match its prepaid credit "
-                "before tax."
+                f"Paddle {totals_source} amount does not match its prepaid "
+                f"credit before tax: subtotal is {subtotal} minor units; "
+                f"expected {expected_subtotal}."
             ),
         )
 
