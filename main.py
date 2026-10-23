@@ -1798,6 +1798,35 @@ async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
             .filter(GatewayEnterpriseEntitlement.user_id == user.id)
             .one_or_none()
         )
+        billing_keys = [
+            {
+                "id": key.id,
+                "label": key.label,
+                "is_active": key.is_active,
+            }
+            for key in keys
+        ]
+        billing_top_ups = [
+            {
+                "id": top_up.id,
+                "key_id": top_up.api_key_id,
+                "key_label": key_labels.get(top_up.api_key_id),
+                "amount_usd": format(
+                    Decimal(top_up.amount_nanos) / NANOS_PER_USD, "f"
+                ),
+                "status": top_up.status,
+                "created_at": top_up.created_at.isoformat() + "Z",
+                "completed_at": (
+                    top_up.completed_at.isoformat() + "Z"
+                    if top_up.completed_at
+                    else None
+                ),
+            }
+            for top_up in top_ups
+        ]
+        enterprise_key_limit = (
+            entitlement.max_active_keys if entitlement is not None else 10
+        )
         db.commit()
     finally:
         db.close()
@@ -1816,35 +1845,9 @@ async def get_account_billing(identity: dict = Depends(verify_firebase_user)):
         "minimum_top_up_usd": 5,
         "maximum_top_up_usd": 500,
         "unit_price_model": "One USD credit per one USD purchased.",
-        "enterprise_key_limit": (
-            entitlement.max_active_keys if entitlement is not None else 10
-        ),
-        "keys": [
-            {
-                "id": key.id,
-                "label": key.label,
-                "is_active": key.is_active,
-            }
-            for key in keys
-        ],
-        "top_ups": [
-            {
-                "id": top_up.id,
-                "key_id": top_up.api_key_id,
-                "key_label": key_labels.get(top_up.api_key_id),
-                "amount_usd": format(
-                    Decimal(top_up.amount_nanos) / NANOS_PER_USD, "f"
-                ),
-                "status": top_up.status,
-                "created_at": top_up.created_at.isoformat() + "Z",
-                "completed_at": (
-                    top_up.completed_at.isoformat() + "Z"
-                    if top_up.completed_at
-                    else None
-                ),
-            }
-            for top_up in top_ups
-        ],
+        "enterprise_key_limit": enterprise_key_limit,
+        "keys": billing_keys,
+        "top_ups": billing_top_ups,
     }
 
 

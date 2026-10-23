@@ -2933,7 +2933,36 @@ class AccountBillingEndpointTests(unittest.TestCase):
                     status="pending",
                 )
             )
-            session.commit()
+            session.commit(            )
+
+    def test_billing_endpoint_serializes_records_with_expiring_sessions(self):
+        self._pending_top_up()
+        expiring_session_factory = sessionmaker(bind=self.engine)
+        with (
+            patch.object(main, "SessionLocal", expiring_session_factory),
+            patch.object(
+                main, "_paddle_configuration", return_value=self.paddle_config
+            ),
+        ):
+            response = self.client.get("/account/billing")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json()["keys"],
+            [
+                {
+                    "id": self.gateway_key_id,
+                    "label": "Billing test key",
+                    "is_active": True,
+                }
+            ],
+        )
+        top_up = response.json()["top_ups"][0]
+        self.assertEqual(top_up["key_id"], self.gateway_key_id)
+        self.assertEqual(top_up["key_label"], "Billing test key")
+        self.assertEqual(top_up["amount_usd"], "5")
+        self.assertEqual(top_up["status"], "pending")
+        self.assertIsNone(top_up["completed_at"])
 
     def test_creates_owner_scoped_checkout_and_persists_pending_top_up(self):
         with (
