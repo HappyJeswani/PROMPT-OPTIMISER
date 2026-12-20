@@ -109,20 +109,23 @@ export default function FeatureRing() {
   const idx = mod(rot);
 
   useEffect(() => {
-    setFlipped(false);
     const timer = setTimeout(() => setFlipped(true), 1900);
     return () => clearTimeout(timer);
   }, [rot]);
 
   useEffect(() => {
     if (paused || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const timer = setTimeout(() => setRot((v) => v + 1), 7500);
+    const timer = setTimeout(() => {
+      setFlipped(false);
+      setRot((v) => v + 1);
+    }, 7500);
     return () => clearTimeout(timer);
   }, [rot, paused]);
 
   const go = (target: number) => {
     let d = mod(target - idx);
     if (d > N / 2) d -= N;
+    setFlipped(false);
     setRot((v) => v + d);
   };
 
@@ -135,8 +138,14 @@ export default function FeatureRing() {
   };
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "ArrowRight") setRot((v) => v + 1);
-    if (e.key === "ArrowLeft") setRot((v) => v - 1);
+    if (e.key === "ArrowRight") {
+      setFlipped(false);
+      setRot((v) => v + 1);
+    }
+    if (e.key === "ArrowLeft") {
+      setFlipped(false);
+      setRot((v) => v - 1);
+    }
   };
 
   const active = FEATURES[idx];
